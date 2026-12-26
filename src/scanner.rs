@@ -2,6 +2,16 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+/// Non-fatal filesystem error encountered for a child entry or subdirectory during a scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanEntryError {
+    /// Path relative to the scan root identifying the affected entry or subdirectory;
+    /// for an iterator-level `read_dir` error, this identifies the parent directory.
+    pub path: PathBuf,
+    /// Human-readable error description.
+    pub message: String,
+}
+
 /// Summary of a completed directory scan.
 ///
 /// Mount-boundary detection compares each entry's `st_dev` (`MetadataExt::dev()`)
@@ -22,6 +32,9 @@ pub struct ScanReport {
     /// Paths of skipped mount points (entries whose device ID differs from the scan root),
     /// relative to the scan root, sorted deterministically.
     pub skipped_mount_points: Vec<PathBuf>,
+    /// Non-fatal errors encountered while scanning child entries or subdirectories,
+    /// sorted deterministically by relative path and message.
+    pub errors: Vec<ScanEntryError>,
 }
 
 /// Errors that can prevent or abort a directory scan.
@@ -62,28 +75,53 @@ pub fn scan_dir(root: &Path) -> Result<ScanReport, ScanError> {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut skipped_symlinks: Vec<PathBuf> = Vec::new();
     let mut skipped_mount_points: Vec<PathBuf> = Vec::new();
+    let mut errors: Vec<ScanEntryError> = Vec::new();
 
     let mut stack: Vec<(PathBuf, PathBuf)> = vec![(root.to_path_buf(), PathBuf::new())];
 
     while let Some((abs_dir, rel_dir)) = stack.pop() {
-        let entries = fs::read_dir(&abs_dir).map_err(|err| ScanError::Io {
-            path: abs_dir.clone(),
-            message: err.to_string(),
-        })?;
+        let entries = match fs::read_dir(&abs_dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                if rel_dir.as_os_str().is_empty() {
+                    return Err(ScanError::Io {
+                        path: abs_dir,
+                        message: err.to_string(),
+                    });
+                }
+                errors.push(ScanEntryError {
+                    path: rel_dir,
+                    message: err.to_string(),
+                });
+                continue;
+            }
+        };
 
         for entry_res in entries {
-            let entry = entry_res.map_err(|err| ScanError::Io {
-                path: abs_dir.clone(),
-                message: err.to_string(),
-            })?;
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(err) => {
+                    errors.push(ScanEntryError {
+                        path: rel_dir.clone(),
+                        message: err.to_string(),
+                    });
+                    continue;
+                }
+            };
 
             let entry_path = entry.path();
             let rel_path = rel_dir.join(entry.file_name());
 
-            let meta = fs::symlink_metadata(&entry_path).map_err(|err| ScanError::Io {
-                path: entry_path.clone(),
-                message: err.to_string(),
-            })?;
+            let meta = match fs::symlink_metadata(&entry_path) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    errors.push(ScanEntryError {
+                        path: rel_path,
+                        message: err.to_string(),
+                    });
+                    continue;
+                }
+            };
 
             if !is_same_device(root_dev, meta.dev()) {
                 skipped_mount_points.push(rel_path);
@@ -106,6 +144,7 @@ pub fn scan_dir(root: &Path) -> Result<ScanReport, ScanError> {
     files.sort();
     skipped_symlinks.sort();
     skipped_mount_points.sort();
+    errors.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.message.cmp(&b.message)));
 
     Ok(ScanReport {
         file_count,
@@ -113,6 +152,7 @@ pub fn scan_dir(root: &Path) -> Result<ScanReport, ScanError> {
         files,
         skipped_symlinks,
         skipped_mount_points,
+        errors,
     })
 }
 
