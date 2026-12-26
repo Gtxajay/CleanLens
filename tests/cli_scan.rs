@@ -1,0 +1,155 @@
+use std::fs::{self, File};
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use cleanlens::scanner::{ScanEntryError, ScanReport, format_scan_report, scan_dir};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Owns a unique temporary root directory and removes only that directory on drop.
+struct TempRootGuard {
+    root: PathBuf,
+}
+
+impl TempRootGuard {
+    fn new() -> Self {
+        let pid = std::process::id();
+        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("cl_m4_{pid}_{seq}"));
+        fs::create_dir(&root).expect("failed to create unique temp root");
+        Self { root }
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl Drop for TempRootGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn scan_sparse_file_reports_logical_and_smaller_allocated_size() {
+    let temp = TempRootGuard::new();
+    let sparse_path = temp.path().join("sparse.bin");
+    let file = File::create(&sparse_path).expect("create sparse file");
+    file.set_len(1024 * 1024).expect("set sparse length");
+    drop(file);
+
+    let report = scan_dir(temp.path()).expect("scan sparse file");
+
+    assert_eq!(report.file_count, 1);
+    assert_eq!(report.total_bytes, 1_048_576);
+    assert!(report.allocated_bytes < report.total_bytes);
+}
+
+#[test]
+fn scan_deduplicates_hard_links_deterministically() {
+    let temp = TempRootGuard::new();
+    let a = temp.path().join("a.bin");
+    let b = temp.path().join("b.bin");
+
+    fs::write(&a, [b'x'; 128]).expect("write a.bin");
+    fs::hard_link(&a, &b).expect("create hard link b.bin");
+
+    let report = scan_dir(temp.path()).expect("scan hard links");
+
+    assert_eq!(report.file_count, 1);
+    assert_eq!(report.total_bytes, 128);
+    assert_eq!(report.deduplicated_hard_links, 1);
+    assert_eq!(report.files, vec![PathBuf::from("a.bin")]);
+    assert_eq!(report.largest_files.len(), 1);
+    assert_eq!(report.largest_files[0].path, PathBuf::from("a.bin"));
+}
+
+#[test]
+fn scan_largest_files_caps_at_ten_in_descending_order() {
+    let temp = TempRootGuard::new();
+    for size in 1u64..=12 {
+        let name = format!("file_{size:02}.bin");
+        fs::write(temp.path().join(name), vec![b'z'; size as usize]).expect("write file");
+    }
+
+    let report = scan_dir(temp.path()).expect("scan 12 files");
+
+    assert_eq!(report.file_count, 12);
+    assert_eq!(report.largest_files.len(), 10);
+    let logical_sizes: Vec<u64> = report
+        .largest_files
+        .iter()
+        .map(|entry| entry.logical_bytes)
+        .collect();
+    assert_eq!(logical_sizes, vec![12, 11, 10, 9, 8, 7, 6, 5, 4, 3]);
+}
+
+#[test]
+fn format_report_incomplete_scan_and_estimate_labels() {
+    let temp = TempRootGuard::new();
+    fs::write(temp.path().join("ok.txt"), b"hello").expect("write ok.txt");
+    symlink(Path::new("missing"), temp.path().join("bad_link")).expect("create symlink");
+
+    let symlink_only = scan_dir(temp.path()).expect("scan with symlink only");
+    assert!(!symlink_only.is_incomplete());
+
+    let symlink_output = format_scan_report(temp.path(), &symlink_only);
+    assert!(symlink_output.contains("Skipped symlinks: 1"));
+    assert!(symlink_output.contains("bad_link"));
+    assert!(!symlink_output.contains("INCOMPLETE SCAN"));
+    assert!(symlink_output.contains("Estimated logical size:"));
+    assert!(symlink_output.contains("Estimated allocated size:"));
+    let lower = symlink_output.to_lowercase();
+    assert!(!lower.contains("physical usage"));
+    assert!(!lower.contains("reclaimable"));
+
+    let partial = ScanReport {
+        file_count: 1,
+        total_bytes: 5,
+        allocated_bytes: 4096,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![PathBuf::from("ok.txt")],
+        skipped_symlinks: vec![PathBuf::from("bad_link")],
+        skipped_mount_points: vec![PathBuf::from("mnt_sub")],
+        errors: vec![ScanEntryError {
+            path: PathBuf::from("locked"),
+            message: "Permission denied".to_string(),
+        }],
+    };
+    assert!(partial.is_incomplete());
+    let partial_output = format_scan_report(temp.path(), &partial);
+    assert!(partial_output.contains("INCOMPLETE SCAN"));
+    assert!(partial_output.contains("Skipped mount points: 1"));
+    assert!(partial_output.contains("mnt_sub"));
+    assert!(partial_output.contains("Errors: 1"));
+    assert!(partial_output.contains("locked: Permission denied"));
+}
+
+#[test]
+fn cli_scan_subcommand_prints_report_and_rejects_bad_args() {
+    let temp = TempRootGuard::new();
+    fs::write(temp.path().join("sample.txt"), b"cleanlens").expect("write sample.txt");
+
+    let bin = env!("CARGO_BIN_EXE_cleanlens");
+
+    let ok = Command::new(bin)
+        .arg("scan")
+        .arg(temp.path())
+        .output()
+        .expect("run cleanlens scan");
+    assert!(ok.status.success(), "expected exit 0, stderr: {:?}", String::from_utf8_lossy(&ok.stderr));
+    let stdout = String::from_utf8_lossy(&ok.stdout);
+    assert!(stdout.contains("Files (unique inodes): 1"));
+    assert!(stdout.contains("Estimated logical size: 9 bytes"));
+    assert!(stdout.contains("Estimated allocated size:"));
+    assert!(stdout.contains("sample.txt"));
+
+    let bad = Command::new(bin)
+        .output()
+        .expect("run cleanlens with no args");
+    assert!(!bad.status.success());
+}
