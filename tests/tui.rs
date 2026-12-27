@@ -1302,6 +1302,7 @@ fn m10_5a_narrow_terminals_render_new_states_without_panic() {
             live_progress: None,
             partial_progress: None,
             compare: Default::default(),
+            save: Default::default(),
         },
         TuiApp::scanning(Path::new("/tmp/scan")),
         TuiApp::cancelled(Path::new("/tmp/cancel")),
@@ -2414,4 +2415,137 @@ fn m11_2_file_types_empty_error_incomplete_and_narrow_render() {
     inc_app.handle_browse_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
     assert!(inc_app.file_types.as_ref().unwrap().is_empty());
     assert_eq!(inc_app.file_types_selected, 0);
+}
+
+#[test]
+fn m13_2_save_report_confirm_cancel_rejections_and_recovery() {
+    use cleanlens::report::read_report_file;
+    use cleanlens::tui::SavePhase;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct LocalGuard(PathBuf);
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("cl_m13_2_save_{pid}_{seq}"));
+    let scan_root = base.join("root");
+    fs::create_dir_all(&scan_root).expect("create temp dirs");
+    let _guard = LocalGuard(base.clone());
+
+    let existing = base.join("existing.json");
+    fs::write(&existing, b"keep-me").expect("write existing file");
+    let out_file = base.join("saved.json");
+    let inside_file = scan_root.join("inside.json");
+
+    let report = ScanReport {
+        file_count: 1,
+        total_bytes: 12,
+        allocated_bytes: 4096,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![PathBuf::from("a.txt")],
+        file_sizes: vec![FileSizes {
+            logical_bytes: 12,
+            allocated_bytes: 4096,
+        }],
+        folders: vec![FolderSummary {
+            path: PathBuf::new(),
+            file_count: 1,
+            logical_bytes: 12,
+            allocated_bytes: 4096,
+            incomplete: false,
+        }],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+
+    let mut app = TuiApp::new(&scan_root, report);
+    let mut terminal = Terminal::new(TestBackend::new(110, 32)).expect("terminal");
+
+    // 1. Open save prompt with 'w', cancel with Esc -> no file written, Results preserved.
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+    assert_eq!(app.save.phase, SavePhase::Input);
+    app.handle_browse_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.save.phase, SavePhase::Inactive);
+    assert!(app.report().is_some());
+
+    // 2. Inside-root path is rejected before confirmation.
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+    app.save.input = inside_file.to_string_lossy().into_owned();
+    app.handle_browse_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.save.phase, SavePhase::Input);
+    assert!(
+        app.save
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Output path rejected")
+    );
+    assert!(!inside_file.exists());
+    assert!(app.report().is_some());
+
+    // 3. Existing destination passes outside-root check -> Confirm -> cancel with 'n'.
+    app.save.input = existing.to_string_lossy().into_owned();
+    app.handle_browse_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.save.phase, SavePhase::Confirm { .. }));
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw confirm save");
+    assert!(buffer_text(&terminal).contains("Confirm Save Report"));
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert_eq!(app.save.phase, SavePhase::Inactive);
+    assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
+
+    // 4. Existing destination confirmed -> refused by write_report_exclusive, file untouched.
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+    app.handle_browse_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.save.phase, SavePhase::Confirm { .. }));
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert_eq!(app.save.phase, SavePhase::Input);
+    assert!(
+        app.save
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Save failed")
+    );
+    assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
+    assert!(app.report().is_some());
+
+    // 5. Error recovery: edit to a valid new path -> confirm -> saved cleanly as valid v2 JSON.
+    app.save.input = out_file.to_string_lossy().into_owned();
+    app.handle_browse_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.save.phase, SavePhase::Confirm { .. }));
+    app.handle_browse_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.save.phase, SavePhase::Inactive);
+    assert!(app.save.error.is_none());
+    assert!(
+        app.save
+            .success
+            .as_deref()
+            .unwrap_or("")
+            .contains("Saved report to")
+    );
+    let loaded = read_report_file(&out_file).expect("read back saved report");
+    assert_eq!(loaded.schema_version, 2);
+    assert_eq!(loaded.file_count, 1);
+    assert_eq!(loaded.allocated_bytes, 4096);
+
+    // Narrow terminals render Save Input and Confirm cleanly without panic.
+    app.open_save_report();
+    for (w, h) in [(30, 10), (15, 5)] {
+        let mut narrow = Terminal::new(TestBackend::new(w, h)).expect("narrow terminal");
+        narrow
+            .draw(|frame| render_tui(frame, &app))
+            .expect("draw narrow save input");
+    }
 }

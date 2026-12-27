@@ -25,8 +25,8 @@ use ratatui::{Frame, Terminal};
 use crate::explain::{EvidenceLevel, explain_folder};
 use crate::file_types::{FileTypeError, FileTypeSummary, compute_file_type_distribution};
 use crate::report::{
-    FolderChangeKind, FolderDiff, ReportDiff, compare_reports, escape_for_terminal,
-    read_report_file,
+    FolderChangeKind, FolderDiff, ReportDiff, SavedReport, compare_reports,
+    ensure_output_outside_scan_root, escape_for_terminal, read_report_file, write_report_exclusive,
 };
 use crate::scanner::{
     FolderSummary, ScanError, ScanOutcome, ScanProgress, ScanReport, scan_dir_cancellable,
@@ -145,6 +145,27 @@ impl CompareState {
             CompareField::Current => &mut self.current_input,
         }
     }
+}
+
+/// Active phase of the explicit save-report workflow on Results screens.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SavePhase {
+    /// Save prompt is closed.
+    #[default]
+    Inactive,
+    /// User is entering a destination JSON file path.
+    Input,
+    /// Path passed outside-root validation; awaiting explicit `Enter` / `y` confirmation.
+    Confirm { output_path: PathBuf },
+}
+
+/// In-memory state for explicitly saving the active Results [`ScanReport`] to JSON.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SaveReportState {
+    pub phase: SavePhase,
+    pub input: String,
+    pub error: Option<String>,
+    pub success: Option<String>,
 }
 
 /// Active sub-view within a finished Results screen.
@@ -450,6 +471,8 @@ pub struct TuiApp {
     pub partial_progress: Option<ScanProgress>,
     /// Saved-report comparison state (`CompareInput` / `CompareResults`).
     pub compare: CompareState,
+    /// Explicit save-report state on Results screens (`w`).
+    pub save: SaveReportState,
 }
 
 impl TuiApp {
@@ -477,6 +500,7 @@ impl TuiApp {
             live_progress: None,
             partial_progress: None,
             compare: CompareState::default(),
+            save: SaveReportState::default(),
         }
     }
 
@@ -503,6 +527,7 @@ impl TuiApp {
             live_progress: None,
             partial_progress: None,
             compare: CompareState::default(),
+            save: SaveReportState::default(),
         }
     }
 
@@ -520,6 +545,7 @@ impl TuiApp {
             live_progress: None,
             partial_progress: None,
             compare: CompareState::default(),
+            save: SaveReportState::default(),
         }
     }
 
@@ -537,6 +563,7 @@ impl TuiApp {
             live_progress: None,
             partial_progress: None,
             compare: CompareState::default(),
+            save: SaveReportState::default(),
         }
     }
 
@@ -554,6 +581,7 @@ impl TuiApp {
             live_progress: None,
             partial_progress: None,
             compare: CompareState::default(),
+            save: SaveReportState::default(),
         }
     }
 
@@ -710,6 +738,7 @@ impl TuiApp {
         self.live_progress = None;
         self.partial_progress = None;
         self.compare = CompareState::default();
+        self.save = SaveReportState::default();
         self.state = TuiScanState::Dashboard {
             input,
             editing_path: false,
@@ -1104,9 +1133,113 @@ impl TuiApp {
         self.browse.rebuild(report_ref);
     }
 
+    /// Open the explicit save-report prompt without writing anything to disk.
+    pub fn open_save_report(&mut self) {
+        if self.report().is_none() {
+            return;
+        }
+        self.save.phase = SavePhase::Input;
+        self.save.error = None;
+        self.save.success = None;
+    }
+
+    /// Validate the entered destination path and move to `SavePhase::Confirm`.
+    fn validate_save_input(&mut self) {
+        let trimmed = self.save.input.trim();
+        if trimmed.is_empty() {
+            self.save.error = Some("Please enter a destination JSON file path.".to_string());
+            return;
+        }
+        let out_path = PathBuf::from(trimmed);
+        let root_path = Path::new(&self.root);
+        if let Err(err) = ensure_output_outside_scan_root(root_path, &out_path) {
+            self.save.error = Some(format!("Output path rejected: {err}"));
+            return;
+        }
+        self.save.error = None;
+        self.save.phase = SavePhase::Confirm {
+            output_path: out_path,
+        };
+    }
+
+    /// Revalidate and atomically save the active `ScanReport` using existing exclusive
+    /// report-writing helpers. Never overwrites existing files or drops scan results.
+    fn execute_save_report(&mut self, output_path: PathBuf) {
+        let root_path = Path::new(&self.root);
+        if let Err(err) = ensure_output_outside_scan_root(root_path, &output_path) {
+            self.save.error = Some(format!("Output path rejected: {err}"));
+            self.save.phase = SavePhase::Input;
+            return;
+        }
+        let Some(report) = self.report() else {
+            self.save.error = Some("No scan report available to save.".to_string());
+            self.save.phase = SavePhase::Inactive;
+            return;
+        };
+        let json = match SavedReport::from_scan_report(root_path, report)
+            .and_then(|saved| saved.to_json_pretty())
+        {
+            Ok(json) => json,
+            Err(err) => {
+                self.save.error = Some(format!("Serialization failed: {err}"));
+                self.save.phase = SavePhase::Input;
+                return;
+            }
+        };
+        if let Err(err) = write_report_exclusive(&output_path, &json) {
+            self.save.error = Some(format!("Save failed: {err}"));
+            self.save.phase = SavePhase::Input;
+            return;
+        }
+        self.save.error = None;
+        self.save.success = Some(format!("Saved report to {}", output_path.to_string_lossy()));
+        self.save.phase = SavePhase::Inactive;
+    }
+
+    fn handle_save_key(&mut self, key: KeyEvent) {
+        match self.save.phase.clone() {
+            SavePhase::Inactive => {}
+            SavePhase::Input => match key.code {
+                KeyCode::Esc => {
+                    self.save.phase = SavePhase::Inactive;
+                    self.save.error = None;
+                }
+                KeyCode::Enter => self.validate_save_input(),
+                KeyCode::Backspace => {
+                    self.save.input.pop();
+                    self.save.error = None;
+                }
+                KeyCode::Char(ch)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    self.save.input.push(ch);
+                    self.save.error = None;
+                }
+                _ => {}
+            },
+            SavePhase::Confirm { output_path } => match key.code {
+                KeyCode::Enter | KeyCode::Char('y') => self.execute_save_report(output_path),
+                KeyCode::Char('e') => {
+                    self.save.phase = SavePhase::Input;
+                    self.save.error = None;
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('b') => {
+                    self.save.phase = SavePhase::Inactive;
+                    self.save.error = None;
+                }
+                _ => {}
+            },
+        }
+    }
+
     /// Handle a key press while browsing or searching a finished scan report.
     pub fn handle_browse_key(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press {
+            return;
+        }
+        if self.save.phase != SavePhase::Inactive {
+            self.handle_save_key(key);
             return;
         }
         if self.browse.search_active {
@@ -1153,6 +1286,7 @@ impl TuiApp {
                     }
                 }
                 KeyCode::Char('f') | KeyCode::Tab => self.toggle_results_view(),
+                KeyCode::Char('w') => self.open_save_report(),
                 KeyCode::Char('d') => self.return_to_dashboard(),
                 _ => {}
             }
@@ -1191,6 +1325,7 @@ impl TuiApp {
                     }
                 }
                 KeyCode::Char('f') | KeyCode::Tab => self.toggle_results_view(),
+                KeyCode::Char('w') => self.open_save_report(),
                 KeyCode::Char('d') => self.return_to_dashboard(),
                 _ => {}
             }
@@ -1209,6 +1344,7 @@ impl TuiApp {
             KeyCode::Char('/') => self.start_search(),
             KeyCode::Char('c') => self.clear_search(),
             KeyCode::Char('f') | KeyCode::Tab => self.toggle_results_view(),
+            KeyCode::Char('w') => self.open_save_report(),
             KeyCode::Char('d') => self.return_to_dashboard(),
             KeyCode::Char('s') => self.cycle_sort_mode(),
             KeyCode::Char('1') => self.set_sort_mode(SortMode::AllocatedBytes),
@@ -1561,6 +1697,67 @@ fn render_compare_details(diff: &ReportDiff) -> Vec<Line<'static>> {
         )));
     }
     lines
+}
+
+fn render_save_overlay_panel(save: &SaveReportState) -> (String, Style, Vec<Line<'static>>) {
+    match &save.phase {
+        SavePhase::Inactive => (String::new(), Style::default(), Vec::new()),
+        SavePhase::Input => {
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    "Save current scan report as schema v2 JSON (exclusive, no overwrite).",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(format!(
+                    "> Output path: {}_",
+                    escape_for_terminal(&save.input)
+                )),
+                Line::from("• Refuses paths inside the scanned root."),
+                Line::from("• Never overwrites an existing file or follows symlinks."),
+            ];
+            if let Some(ref err) = save.error {
+                lines.push(Line::from(vec![
+                    Span::styled("Error: ", Style::default().fg(Color::Red)),
+                    Span::raw(escape_for_terminal(err)),
+                ]));
+            }
+            (
+                " Save Report (Enter path) ".to_string(),
+                Style::default().fg(Color::Yellow),
+                lines,
+            )
+        }
+        SavePhase::Confirm { output_path } => {
+            let shown = escape_for_terminal(&output_path.to_string_lossy());
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    "Confirm writing schema v2 JSON report:",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(format!("  Destination: {shown}")),
+                Line::from("• Exclusive atomic write (0600 temp + RENAME_NOREPLACE)."),
+                Line::from("• Will not overwrite existing files or follow symlinks."),
+                Line::from("• Scan results remain open in the TUI afterward."),
+            ];
+            if let Some(ref err) = save.error {
+                lines.push(Line::from(vec![
+                    Span::styled("Error: ", Style::default().fg(Color::Red)),
+                    Span::raw(escape_for_terminal(err)),
+                ]));
+            }
+            (
+                " Confirm Save Report ".to_string(),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+                lines,
+            )
+        }
+    }
 }
 
 fn render_file_types_lines(
@@ -2326,59 +2523,77 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
             )
         }
         TuiScanState::Completed(report) => {
-            let (summary, mut details) = render_report_summary(report, &app.browse);
+            let (mut summary, mut details) = render_report_summary(report, &app.browse);
+            if let Some(ref msg) = app.save.success {
+                summary.push(Line::from(vec![
+                    Span::styled("Saved: ", Style::default().fg(Color::Green)),
+                    Span::raw(escape_for_terminal(msg)),
+                ]));
+            }
             append_selected_explanation(&mut details, app);
             let viewport_rows = chunks[2].height.saturating_sub(2) as usize;
-            let (title, title_border_style, browse_lines) = match app.results_view {
-                ResultsView::Browse => {
-                    let (t, s) = browse_panel_title(app);
-                    (
-                        t,
-                        s,
-                        render_browse_lines(report, &app.browse, viewport_rows),
-                    )
+            let (title, title_border_style, browse_lines) = if app.save.phase != SavePhase::Inactive
+            {
+                render_save_overlay_panel(&app.save)
+            } else {
+                match app.results_view {
+                    ResultsView::Browse => {
+                        let (t, s) = browse_panel_title(app);
+                        (
+                            t,
+                            s,
+                            render_browse_lines(report, &app.browse, viewport_rows),
+                        )
+                    }
+                    ResultsView::LargestFolders => (
+                        format!(
+                            " Largest Folders ({}) — nested totals ",
+                            app.largest_folder_indices.len()
+                        ),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                        render_largest_folders_lines(
+                            report,
+                            &app.largest_folder_indices,
+                            app.largest_selected,
+                            viewport_rows,
+                        ),
+                    ),
+                    ResultsView::FileTypes => (
+                        format!(
+                            " File Types ({}) — filename-based ",
+                            app.file_types.as_ref().map_or(0, Vec::len)
+                        ),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                        render_file_types_lines(
+                            &app.file_types,
+                            false,
+                            app.file_types_selected,
+                            viewport_rows,
+                        ),
+                    ),
                 }
-                ResultsView::LargestFolders => (
-                    format!(
-                        " Largest Folders ({}) — nested totals ",
-                        app.largest_folder_indices.len()
-                    ),
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                    render_largest_folders_lines(
-                        report,
-                        &app.largest_folder_indices,
-                        app.largest_selected,
-                        viewport_rows,
-                    ),
-                ),
-                ResultsView::FileTypes => (
-                    format!(
-                        " File Types ({}) — filename-based ",
-                        app.file_types.as_ref().map_or(0, Vec::len)
-                    ),
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                    render_file_types_lines(
-                        &app.file_types,
-                        false,
-                        app.file_types_selected,
-                        viewport_rows,
-                    ),
-                ),
             };
-            let (footer, footer_style) = if app.browse.search_active {
-                (
+            let (footer, footer_style) = match app.save.phase {
+                SavePhase::Input => (
+                    "Save: type path | Bksp del | Enter validate | Esc cancel | Ctrl+C quit",
+                    Style::default().fg(Color::Yellow),
+                ),
+                SavePhase::Confirm { .. } => (
+                    "Enter/y confirm save | e edit path | Esc/n cancel | Ctrl+C quit",
+                    Style::default().fg(Color::Yellow),
+                ),
+                SavePhase::Inactive if app.browse.search_active => (
                     "Search: type filter | Bksp del | Enter apply | Esc clear",
                     Style::default().fg(Color::Yellow),
-                )
-            } else {
-                (
-                    "↑/↓ move | Enter open | f/Tab view | / search | s/1-4 sort | d dash | q quit",
+                ),
+                SavePhase::Inactive => (
+                    "↑/↓ move | f/Tab view | w save | / search | s/1-4 sort | d dash | q quit",
                     Style::default().fg(Color::DarkGray),
-                )
+                ),
             };
             let details_border = if report.is_incomplete() {
                 Style::default().fg(Color::Yellow)
@@ -2398,59 +2613,77 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
             )
         }
         TuiScanState::Incomplete(report) => {
-            let (summary, mut details) = render_report_summary(report, &app.browse);
+            let (mut summary, mut details) = render_report_summary(report, &app.browse);
+            if let Some(ref msg) = app.save.success {
+                summary.push(Line::from(vec![
+                    Span::styled("Saved: ", Style::default().fg(Color::Green)),
+                    Span::raw(escape_for_terminal(msg)),
+                ]));
+            }
             append_selected_explanation(&mut details, app);
             let viewport_rows = chunks[2].height.saturating_sub(2) as usize;
-            let (title, title_border_style, browse_lines) = match app.results_view {
-                ResultsView::Browse => {
-                    let (t, s) = browse_panel_title(app);
-                    (
-                        t,
-                        s,
-                        render_browse_lines(report, &app.browse, viewport_rows),
-                    )
+            let (title, title_border_style, browse_lines) = if app.save.phase != SavePhase::Inactive
+            {
+                render_save_overlay_panel(&app.save)
+            } else {
+                match app.results_view {
+                    ResultsView::Browse => {
+                        let (t, s) = browse_panel_title(app);
+                        (
+                            t,
+                            s,
+                            render_browse_lines(report, &app.browse, viewport_rows),
+                        )
+                    }
+                    ResultsView::LargestFolders => (
+                        format!(
+                            " Largest Folders ({}) — nested totals ",
+                            app.largest_folder_indices.len()
+                        ),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                        render_largest_folders_lines(
+                            report,
+                            &app.largest_folder_indices,
+                            app.largest_selected,
+                            viewport_rows,
+                        ),
+                    ),
+                    ResultsView::FileTypes => (
+                        format!(
+                            " File Types ({}) — PARTIAL ",
+                            app.file_types.as_ref().map_or(0, Vec::len)
+                        ),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                        render_file_types_lines(
+                            &app.file_types,
+                            true,
+                            app.file_types_selected,
+                            viewport_rows,
+                        ),
+                    ),
                 }
-                ResultsView::LargestFolders => (
-                    format!(
-                        " Largest Folders ({}) — nested totals ",
-                        app.largest_folder_indices.len()
-                    ),
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                    render_largest_folders_lines(
-                        report,
-                        &app.largest_folder_indices,
-                        app.largest_selected,
-                        viewport_rows,
-                    ),
-                ),
-                ResultsView::FileTypes => (
-                    format!(
-                        " File Types ({}) — PARTIAL ",
-                        app.file_types.as_ref().map_or(0, Vec::len)
-                    ),
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                    render_file_types_lines(
-                        &app.file_types,
-                        true,
-                        app.file_types_selected,
-                        viewport_rows,
-                    ),
-                ),
             };
-            let (footer, footer_style) = if app.browse.search_active {
-                (
+            let (footer, footer_style) = match app.save.phase {
+                SavePhase::Input => (
+                    "Save: type path | Bksp del | Enter validate | Esc cancel | Ctrl+C quit",
+                    Style::default().fg(Color::Yellow),
+                ),
+                SavePhase::Confirm { .. } => (
+                    "Enter/y confirm save | e edit path | Esc/n cancel | Ctrl+C quit",
+                    Style::default().fg(Color::Yellow),
+                ),
+                SavePhase::Inactive if app.browse.search_active => (
                     "Search: type filter | Bksp del | Enter apply | Esc clear",
                     Style::default().fg(Color::Yellow),
-                )
-            } else {
-                (
-                    "↑/↓ move | Enter open | f/Tab view | / search | s/1-4 sort | d dash | q quit",
+                ),
+                SavePhase::Inactive => (
+                    "↑/↓ move | f/Tab view | w save | / search | s/1-4 sort | d dash | q quit",
                     Style::default().fg(Color::DarkGray),
-                )
+                ),
             };
             (
                 "INCOMPLETE / PARTIAL",
@@ -2855,7 +3088,7 @@ where
                     }
                 }
                 _ => {
-                    if app.browse.search_active {
+                    if app.browse.search_active || app.save.phase != SavePhase::Inactive {
                         app.handle_browse_key(key);
                     } else if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
                         break;
