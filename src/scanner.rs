@@ -5,6 +5,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use rustix::fs::{
     AtFlags, CWD, Dir, FileType, Mode, OFlags, ResolveFlags, fstat, openat, openat2, statat,
@@ -114,6 +115,171 @@ pub enum ScanError {
     Overflow(&'static str),
     /// The scan was cancelled before completion.
     Cancelled,
+}
+
+/// Terminal or in-flight state of a [`ScanProgress`] snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanProgressState {
+    /// Traversal or aggregation is still running.
+    Scanning,
+    /// Scan finished and produced a [`ScanReport`].
+    Completed,
+    /// Scan was cancelled; counters reflect a `CANCELLED / PARTIAL` snapshot only.
+    Cancelled,
+    /// Scan aborted due to a fatal [`ScanError`]; counters reflect a partial snapshot.
+    Failed,
+}
+
+/// Fixed-size, copyable live progress snapshot emitted during scanning.
+///
+/// Counter semantics (consistent across **every** state, including [`ScanProgressState::Completed`]):
+/// - `files_observed`: number of regular-file paths observed during traversal,
+///   before hard-link deduplication.
+/// - `logical_bytes_observed` / `allocated_bytes_observed`: cumulative observed
+///   logical (`st_size`) and estimated allocated (`st_blocks * 512`) bytes,
+///   before hard-link deduplication.
+/// - `skipped_symlinks`, `skipped_mount_points`, `errors`: distinct entries recorded;
+///   `EAGAIN` retries never double-count an entry.
+/// - `saturated`: `true` if any `ScanProgress` counter saturated at `u64::MAX`.
+///   [`ScanReport`] always uses checked arithmetic and still returns [`ScanError::Overflow`].
+/// - Final deduplicated totals come only from [`ScanReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanProgress {
+    pub state: ScanProgressState,
+    pub files_observed: u64,
+    pub logical_bytes_observed: u64,
+    pub allocated_bytes_observed: u64,
+    pub skipped_symlinks: u64,
+    pub skipped_mount_points: u64,
+    pub errors: u64,
+    pub elapsed: Duration,
+    pub saturated: bool,
+}
+
+/// Outcome returned by [`scan_dir_with_progress`].
+///
+/// Only [`ScanOutcome::Completed`] carries a [`ScanReport`]. A cancelled scan
+/// never produces a completed report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanOutcome {
+    Completed {
+        report: ScanReport,
+        progress: ScanProgress,
+    },
+    /// Explicitly represents a `CANCELLED / PARTIAL` snapshot with no [`ScanReport`].
+    Cancelled { partial: ScanProgress },
+    Failed {
+        error: ScanError,
+        partial: ScanProgress,
+    },
+}
+
+#[derive(Default)]
+struct ProgressAccum {
+    files_observed: u64,
+    logical_bytes_observed: u64,
+    allocated_bytes_observed: u64,
+    skipped_symlinks: u64,
+    skipped_mount_points: u64,
+    errors: u64,
+    saturated: bool,
+}
+
+fn saturating_add_flag(current: u64, delta: u64, saturated: &mut bool) -> u64 {
+    match current.checked_add(delta) {
+        Some(sum) => sum,
+        None => {
+            *saturated = true;
+            u64::MAX
+        }
+    }
+}
+
+impl ProgressAccum {
+    fn record_file(&mut self, logical_bytes: u64, allocated_bytes: u64) {
+        self.files_observed = saturating_add_flag(self.files_observed, 1, &mut self.saturated);
+        self.logical_bytes_observed = saturating_add_flag(
+            self.logical_bytes_observed,
+            logical_bytes,
+            &mut self.saturated,
+        );
+        self.allocated_bytes_observed = saturating_add_flag(
+            self.allocated_bytes_observed,
+            allocated_bytes,
+            &mut self.saturated,
+        );
+    }
+
+    fn sync_vec_counts(&mut self, skipped_symlinks: usize, skipped_mounts: usize, errors: usize) {
+        self.skipped_symlinks = u64::try_from(skipped_symlinks).unwrap_or_else(|_| {
+            self.saturated = true;
+            u64::MAX
+        });
+        self.skipped_mount_points = u64::try_from(skipped_mounts).unwrap_or_else(|_| {
+            self.saturated = true;
+            u64::MAX
+        });
+        self.errors = u64::try_from(errors).unwrap_or_else(|_| {
+            self.saturated = true;
+            u64::MAX
+        });
+    }
+
+    fn snapshot(&self, state: ScanProgressState, elapsed: Duration) -> ScanProgress {
+        ScanProgress {
+            state,
+            files_observed: self.files_observed,
+            logical_bytes_observed: self.logical_bytes_observed,
+            allocated_bytes_observed: self.allocated_bytes_observed,
+            skipped_symlinks: self.skipped_symlinks,
+            skipped_mount_points: self.skipped_mount_points,
+            errors: self.errors,
+            elapsed,
+            saturated: self.saturated,
+        }
+    }
+}
+
+struct ProgressReporter<'a> {
+    start: Instant,
+    last_emit: Instant,
+    interval: Duration,
+    now: &'a mut dyn FnMut() -> Instant,
+    on_progress: &'a mut dyn FnMut(ScanProgress),
+}
+
+impl<'a> ProgressReporter<'a> {
+    fn new(
+        interval: Duration,
+        now: &'a mut dyn FnMut() -> Instant,
+        on_progress: &'a mut dyn FnMut(ScanProgress),
+    ) -> Self {
+        let start = now();
+        Self {
+            start,
+            last_emit: start,
+            interval,
+            now,
+            on_progress,
+        }
+    }
+
+    fn maybe_emit(&mut self, accum: &ProgressAccum) {
+        let current = (self.now)();
+        if current.saturating_duration_since(self.last_emit) >= self.interval {
+            self.last_emit = current;
+            let elapsed = current.saturating_duration_since(self.start);
+            (self.on_progress)(accum.snapshot(ScanProgressState::Scanning, elapsed));
+        }
+    }
+
+    fn emit_final(&mut self, accum: &ProgressAccum, state: ScanProgressState) -> ScanProgress {
+        let current = (self.now)();
+        let elapsed = current.saturating_duration_since(self.start);
+        let snap = accum.snapshot(state, elapsed);
+        (self.on_progress)(snap);
+        snap
+    }
 }
 
 /// Maximum number of simultaneously retained open directory file descriptors
@@ -558,11 +724,109 @@ pub fn scan_dir_cancellable(root: &Path, cancel: &AtomicBool) -> Result<ScanRepo
             live_dir_fds: 0,
             peak_dir_fds: 0,
         };
-        scan_dir_core_impl(root, Some(cancel), Some(&mut hooks))
+        scan_dir_core_impl(root, Some(cancel), None, Some(&mut hooks)).0
     }
     #[cfg(not(test))]
     {
         scan_dir_impl(root, Some(cancel))
+    }
+}
+
+/// Scan `root` with cooperative cancellation and a synchronous, time-throttled
+/// progress callback invoked on the caller's thread.
+///
+/// Always shares the exact same descriptor-relative traversal core as [`scan_dir`]
+/// and [`scan_dir_cancellable`]. Always invokes `on_progress` with one final
+/// snapshot ([`ScanProgressState::Completed`], [`ScanProgressState::Cancelled`],
+/// or [`ScanProgressState::Failed`]). Only [`ScanOutcome::Completed`] carries a
+/// [`ScanReport`].
+///
+/// Blocked syscall limitation: a thread blocked inside a kernel syscall
+/// (`openat2`, `fstat`, `getdents`) cannot be interrupted, and no progress or
+/// elapsed-time updates arrive until that syscall returns.
+pub fn scan_dir_with_progress<F>(
+    root: &Path,
+    cancel: &AtomicBool,
+    progress_interval: Duration,
+    mut on_progress: F,
+) -> ScanOutcome
+where
+    F: FnMut(ScanProgress),
+{
+    let mut now = Instant::now;
+    scan_dir_with_progress_clock(root, cancel, progress_interval, &mut now, &mut on_progress)
+}
+
+fn scan_dir_with_progress_clock(
+    root: &Path,
+    cancel: &AtomicBool,
+    progress_interval: Duration,
+    now: &mut dyn FnMut() -> Instant,
+    on_progress: &mut dyn FnMut(ScanProgress),
+) -> ScanOutcome {
+    #[cfg(test)]
+    {
+        let mut hooks = TestHooks {
+            on_before_stat: &mut |_| {},
+            on_before_dir_open: &mut |_| {},
+            inject_openat2_err: &mut |_, _| None,
+            live_dir_fds: 0,
+            peak_dir_fds: 0,
+        };
+        scan_dir_with_progress_clock_with_hooks(
+            root,
+            cancel,
+            progress_interval,
+            now,
+            on_progress,
+            Some(&mut hooks),
+        )
+    }
+    #[cfg(not(test))]
+    {
+        let mut reporter = ProgressReporter::new(progress_interval, now, on_progress);
+        let (res, accum) = scan_dir_core_impl(root, Some(cancel), Some(&mut reporter));
+        match res {
+            Ok(report) => {
+                let progress = reporter.emit_final(&accum, ScanProgressState::Completed);
+                ScanOutcome::Completed { report, progress }
+            }
+            Err(ScanError::Cancelled) => {
+                let partial = reporter.emit_final(&accum, ScanProgressState::Cancelled);
+                ScanOutcome::Cancelled { partial }
+            }
+            Err(error) => {
+                let partial = reporter.emit_final(&accum, ScanProgressState::Failed);
+                ScanOutcome::Failed { error, partial }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn scan_dir_with_progress_clock_with_hooks(
+    root: &Path,
+    cancel: &AtomicBool,
+    progress_interval: Duration,
+    now: &mut dyn FnMut() -> Instant,
+    on_progress: &mut dyn FnMut(ScanProgress),
+    hooks: Option<&mut TestHooks<'_>>,
+) -> ScanOutcome {
+    let mut reporter = ProgressReporter::new(progress_interval, now, on_progress);
+    let (res, accum) = scan_dir_core_impl(root, Some(cancel), Some(&mut reporter), hooks);
+    match res {
+        Ok(report) => {
+            let progress = reporter.emit_final(&accum, ScanProgressState::Completed);
+            ScanOutcome::Completed { report, progress }
+        }
+        Err(ScanError::Cancelled) => {
+            let partial = reporter.emit_final(&accum, ScanProgressState::Cancelled);
+            ScanOutcome::Cancelled { partial }
+        }
+        Err(error) => {
+            let partial = reporter.emit_final(&accum, ScanProgressState::Failed);
+            ScanOutcome::Failed { error, partial }
+        }
     }
 }
 
@@ -588,17 +852,37 @@ where
 
 #[cfg(not(test))]
 fn scan_dir_impl(root: &Path, cancel: Option<&AtomicBool>) -> Result<ScanReport, ScanError> {
-    scan_dir_core_impl(root, cancel)
+    scan_dir_core_impl(root, cancel, None).0
 }
 
 #[cfg(test)]
 fn scan_dir_core(root: &Path, hooks: Option<&mut TestHooks<'_>>) -> Result<ScanReport, ScanError> {
-    scan_dir_core_impl(root, None, hooks)
+    scan_dir_core_impl(root, None, None, hooks).0
 }
 
 fn scan_dir_core_impl(
     root: &Path,
     cancel: Option<&AtomicBool>,
+    mut reporter: Option<&mut ProgressReporter<'_>>,
+    #[cfg(test)] hooks: Option<&mut TestHooks<'_>>,
+) -> (Result<ScanReport, ScanError>, ProgressAccum) {
+    let mut accum = ProgressAccum::default();
+    let res = scan_dir_core_inner(
+        root,
+        cancel,
+        &mut accum,
+        &mut reporter,
+        #[cfg(test)]
+        hooks,
+    );
+    (res, accum)
+}
+
+fn scan_dir_core_inner(
+    root: &Path,
+    cancel: Option<&AtomicBool>,
+    accum: &mut ProgressAccum,
+    reporter: &mut Option<&mut ProgressReporter<'_>>,
     #[cfg(test)] mut hooks: Option<&mut TestHooks<'_>>,
 ) -> Result<ScanReport, ScanError> {
     if is_cancelled(cancel) {
@@ -677,6 +961,14 @@ fn scan_dir_core_impl(
     }];
 
     while !stack.is_empty() {
+        accum.sync_vec_counts(
+            skipped_symlinks.len(),
+            skipped_mount_points.len(),
+            errors.len(),
+        );
+        if let Some(rep) = reporter.as_deref_mut() {
+            rep.maybe_emit(accum);
+        }
         if is_cancelled(cancel) {
             #[cfg(test)]
             if let Some(h) = hooks.as_deref_mut() {
@@ -820,6 +1112,7 @@ fn scan_dir_core_impl(
                 logical_bytes,
                 allocated_bytes,
             });
+            accum.record_file(logical_bytes, allocated_bytes);
         } else if file_type == FileType::Directory {
             // Opening `child_fd` plus its temporary `list_fd` requires 2 additional
             // directory FDs alongside the `stack.len()` FDs already retained.
@@ -984,6 +1277,11 @@ fn scan_dir_core_impl(
         }
     }
 
+    accum.sync_vec_counts(
+        skipped_symlinks.len(),
+        skipped_mount_points.len(),
+        errors.len(),
+    );
     candidates.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
     let (
@@ -2004,7 +2302,7 @@ mod tests {
                 peak_dir_fds: 0,
             };
 
-            let res = scan_dir_core_impl(&base, Some(&cancel), Some(&mut hooks));
+            let res = scan_dir_core_impl(&base, Some(&cancel), None, Some(&mut hooks)).0;
             (res, hooks.live_dir_fds)
         };
         assert_eq!(res, Err(ScanError::Cancelled));
@@ -2088,5 +2386,542 @@ mod tests {
         let res = aggregate_candidates(candidates, &mut folder_map, Some(&cancel), Some(&mut hook));
         assert_eq!(res, Err(ScanError::Cancelled));
         assert_eq!(seen, 1, "aggregation must stop after cancellation");
+    }
+
+    #[test]
+    fn m10_2_progress_hard_links_observed_gte_report_and_monotonic() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::AtomicU64;
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m10_2_hl_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+
+        let a = base.join("a.bin");
+        let b = base.join("b.bin");
+        let c = base.join("c.bin");
+        fs::write(&a, vec![1u8; 1024]).expect("write a");
+        fs::hard_link(&a, &b).expect("hard link b");
+        fs::write(&c, vec![2u8; 512]).expect("write c");
+        symlink(base.join("a.bin"), base.join("sym")).expect("symlink");
+
+        let cancel = AtomicBool::new(false);
+        let mut snapshots = Vec::new();
+        let outcome = scan_dir_with_progress(&base, &cancel, Duration::ZERO, |snap| {
+            snapshots.push(snap);
+        });
+
+        let (report, progress) = match outcome {
+            ScanOutcome::Completed { report, progress } => (report, progress),
+            other => panic!("expected Completed, got {other:?}"),
+        };
+
+        assert_eq!(progress.state, ScanProgressState::Completed);
+        assert_eq!(report.file_count, 2);
+        assert_eq!(report.deduplicated_hard_links, 1);
+        assert_eq!(progress.files_observed, 3);
+        assert!(progress.files_observed >= report.file_count);
+        assert!(progress.logical_bytes_observed >= report.total_bytes);
+        assert!(progress.allocated_bytes_observed >= report.allocated_bytes);
+        assert_eq!(progress.skipped_symlinks, 1);
+        assert_eq!(progress.skipped_mount_points, 0);
+        assert_eq!(progress.errors, 0);
+        assert!(!progress.saturated);
+
+        assert!(!snapshots.is_empty());
+        assert_eq!(
+            snapshots.last().unwrap().state,
+            ScanProgressState::Completed
+        );
+        for w in snapshots.windows(2) {
+            assert!(w[1].files_observed >= w[0].files_observed);
+            assert!(w[1].logical_bytes_observed >= w[0].logical_bytes_observed);
+            assert!(w[1].allocated_bytes_observed >= w[0].allocated_bytes_observed);
+            assert!(w[1].skipped_symlinks >= w[0].skipped_symlinks);
+            assert!(w[1].skipped_mount_points >= w[0].skipped_mount_points);
+            assert!(w[1].errors >= w[0].errors);
+        }
+    }
+
+    #[test]
+    fn m10_2_progress_throttling_with_injected_clock() {
+        use std::fs;
+        use std::sync::atomic::AtomicU64;
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m10_2_throttle_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+        for i in 0..6 {
+            fs::write(base.join(format!("f{i}.txt")), b"hello").expect("write file");
+        }
+
+        let origin = Instant::now();
+        let mut tick = 0u64;
+        let mut now = || {
+            let t = origin + Duration::from_millis(tick * 10);
+            tick += 1;
+            t
+        };
+
+        let cancel = AtomicBool::new(false);
+        let mut snapshots = Vec::new();
+        let mut on_progress = |snap: ScanProgress| snapshots.push(snap);
+        let outcome = scan_dir_with_progress_clock(
+            &base,
+            &cancel,
+            Duration::from_millis(30),
+            &mut now,
+            &mut on_progress,
+        );
+
+        assert!(matches!(outcome, ScanOutcome::Completed { .. }));
+        let scanning_count = snapshots
+            .iter()
+            .filter(|s| s.state == ScanProgressState::Scanning)
+            .count();
+        // Throttled: strictly fewer intermediate snapshots than files processed.
+        assert!(
+            scanning_count < 6,
+            "expected throttling, got {scanning_count}"
+        );
+        assert_eq!(
+            snapshots.last().unwrap().state,
+            ScanProgressState::Completed
+        );
+        assert!(snapshots.last().unwrap().elapsed >= Duration::from_millis(30));
+    }
+
+    #[test]
+    fn m10_2_progress_cancel_from_callback_returns_partial_and_releases_fds() {
+        use std::fs;
+        use std::sync::atomic::AtomicU64;
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m10_2_cbcancel_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+        for i in 0..5 {
+            fs::write(base.join(format!("f{i}.txt")), b"abcd").expect("write file");
+        }
+
+        let cancel = AtomicBool::new(false);
+        let mut seen_final = None;
+        let origin = Instant::now();
+        let mut now = || origin;
+        let mut on_progress = |snap: ScanProgress| {
+            if snap.state == ScanProgressState::Scanning && snap.files_observed >= 1 {
+                cancel.store(true, Ordering::Release);
+            } else if snap.state == ScanProgressState::Cancelled {
+                seen_final = Some(snap);
+            }
+        };
+        let mut reporter = ProgressReporter::new(Duration::ZERO, &mut now, &mut on_progress);
+        let (res, accum, live_dir_fds) = {
+            let mut hooks = TestHooks {
+                on_before_stat: &mut |_| {},
+                on_before_dir_open: &mut |_| {},
+                inject_openat2_err: &mut |_, _| None,
+                live_dir_fds: 0,
+                peak_dir_fds: 0,
+            };
+            let (res, accum) =
+                scan_dir_core_impl(&base, Some(&cancel), Some(&mut reporter), Some(&mut hooks));
+            (res, accum, hooks.live_dir_fds)
+        };
+        assert_eq!(res, Err(ScanError::Cancelled));
+        let partial = reporter.emit_final(&accum, ScanProgressState::Cancelled);
+        assert_eq!(partial.state, ScanProgressState::Cancelled);
+        assert!(partial.files_observed >= 1);
+        assert_eq!(live_dir_fds, 0);
+        assert_eq!(seen_final, Some(partial));
+    }
+
+    #[test]
+    fn m10_2_progress_eagain_retries_never_double_count() {
+        use std::fs;
+        use std::sync::atomic::AtomicU64;
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m10_2_eagain_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+        fs::write(base.join("one.txt"), b"12345").expect("write file");
+
+        let mut remaining = 2usize;
+        let mut hooks = TestHooks {
+            on_before_stat: &mut |_| {},
+            on_before_dir_open: &mut |_| {},
+            inject_openat2_err: &mut |rel, stage| {
+                if rel == Path::new("one.txt") && stage == "entry_meta" && remaining > 0 {
+                    remaining -= 1;
+                    Some(Errno::AGAIN)
+                } else {
+                    None
+                }
+            },
+            live_dir_fds: 0,
+            peak_dir_fds: 0,
+        };
+        let (res, accum) = scan_dir_core_impl(&base, None, None, Some(&mut hooks));
+        let report = res.expect("scan succeeds after EAGAIN retries");
+        assert_eq!(report.file_count, 1);
+        assert_eq!(accum.files_observed, 1);
+        assert_eq!(accum.logical_bytes_observed, 5);
+        assert_eq!(accum.errors, 0);
+        assert_eq!(hooks.live_dir_fds, 0);
+    }
+
+    #[test]
+    fn m10_2_progress_fatal_error_emits_failed_and_releases_fds() {
+        use std::sync::atomic::AtomicU64;
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let missing = std::env::temp_dir().join(format!("cl_m10_2_missing_{pid}_{seq}"));
+
+        let cancel = AtomicBool::new(false);
+        let mut states = Vec::new();
+        let outcome = scan_dir_with_progress(&missing, &cancel, Duration::ZERO, |snap| {
+            states.push(snap.state);
+        });
+        assert!(matches!(
+            outcome,
+            ScanOutcome::Failed {
+                error: ScanError::Io { .. },
+                partial: ScanProgress {
+                    state: ScanProgressState::Failed,
+                    ..
+                },
+            }
+        ));
+        assert_eq!(states.last().copied(), Some(ScanProgressState::Failed));
+    }
+
+    #[test]
+    fn m10_2_progress_saturating_overflow_sets_flag() {
+        let mut accum = ProgressAccum {
+            files_observed: u64::MAX,
+            logical_bytes_observed: u64::MAX - 2,
+            allocated_bytes_observed: u64::MAX,
+            ..ProgressAccum::default()
+        };
+        accum.record_file(10, 512);
+        assert!(accum.saturated);
+        assert_eq!(accum.files_observed, u64::MAX);
+        assert_eq!(accum.logical_bytes_observed, u64::MAX);
+        assert_eq!(accum.allocated_bytes_observed, u64::MAX);
+
+        // ScanReport checked arithmetic remains strict.
+        assert_eq!(
+            checked_add_u64(u64::MAX, 1, "total_bytes"),
+            Err(ScanError::Overflow("total_bytes"))
+        );
+    }
+
+    #[test]
+    fn m10_2_progress_cancel_during_aggregation_returns_cancelled_outcome() {
+        use std::fs;
+        use std::sync::atomic::AtomicU64;
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m10_2_agg_cancel_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+        fs::write(base.join("only.txt"), b"hello").expect("write only file");
+
+        let cancel = AtomicBool::new(false);
+        let origin = Instant::now();
+        let mut now = || origin;
+        let mut states = Vec::new();
+        let mut on_progress = |snap: ScanProgress| {
+            states.push(snap.state);
+            // Trigger cancellation after the sole file has been observed, right
+            // before traversal exits into candidate aggregation.
+            if snap.state == ScanProgressState::Scanning && snap.files_observed == 1 {
+                cancel.store(true, Ordering::Release);
+            }
+        };
+
+        let (outcome, live_dir_fds) = {
+            let mut hooks = TestHooks {
+                on_before_stat: &mut |_| {},
+                on_before_dir_open: &mut |_| {},
+                inject_openat2_err: &mut |_, _| None,
+                live_dir_fds: 0,
+                peak_dir_fds: 0,
+            };
+            let outcome = scan_dir_with_progress_clock_with_hooks(
+                &base,
+                &cancel,
+                Duration::ZERO,
+                &mut now,
+                &mut on_progress,
+                Some(&mut hooks),
+            );
+            (outcome, hooks.live_dir_fds)
+        };
+
+        match outcome {
+            ScanOutcome::Cancelled { partial } => {
+                assert_eq!(partial.state, ScanProgressState::Cancelled);
+                assert_eq!(partial.files_observed, 1);
+                assert_eq!(partial.logical_bytes_observed, 5);
+            }
+            other => panic!("expected Cancelled outcome, got {other:?}"),
+        }
+        assert_eq!(live_dir_fds, 0);
+        assert_eq!(states.last().copied(), Some(ScanProgressState::Cancelled));
+    }
+
+    #[test]
+    fn m10_2_progress_mid_traversal_enosys_emits_failed_partial_and_releases_fds() {
+        use std::fs;
+        use std::sync::atomic::AtomicU64;
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m10_2_mid_enosys_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+        fs::write(base.join("a.txt"), b"aaa").expect("write a");
+        fs::write(base.join("b.txt"), b"bbb").expect("write b");
+
+        let cancel = AtomicBool::new(false);
+        let origin = Instant::now();
+        let mut now = || origin;
+        let mut states = Vec::new();
+        let mut on_progress = |snap: ScanProgress| states.push(snap.state);
+
+        let mut entry_calls = 0usize;
+        let (outcome, live_dir_fds) = {
+            let mut hooks = TestHooks {
+                on_before_stat: &mut |_| {},
+                on_before_dir_open: &mut |_| {},
+                inject_openat2_err: &mut |_rel, stage| {
+                    if stage == "entry_meta" {
+                        entry_calls += 1;
+                        if entry_calls == 2 {
+                            return Some(Errno::NOSYS);
+                        }
+                    }
+                    None
+                },
+                live_dir_fds: 0,
+                peak_dir_fds: 0,
+            };
+            let outcome = scan_dir_with_progress_clock_with_hooks(
+                &base,
+                &cancel,
+                Duration::ZERO,
+                &mut now,
+                &mut on_progress,
+                Some(&mut hooks),
+            );
+            (outcome, hooks.live_dir_fds)
+        };
+
+        match outcome {
+            ScanOutcome::Failed { error, partial } => {
+                assert!(matches!(
+                    error,
+                    ScanError::UnsupportedKernelOrBlocked { .. }
+                ));
+                assert_eq!(partial.state, ScanProgressState::Failed);
+                assert_eq!(partial.files_observed, 1);
+                assert_eq!(partial.logical_bytes_observed, 3);
+            }
+            other => panic!("expected Failed outcome, got {other:?}"),
+        }
+        assert_eq!(live_dir_fds, 0);
+        assert_eq!(states.last().copied(), Some(ScanProgressState::Failed));
+    }
+
+    #[test]
+    fn m10_2_progress_cancel_during_aggregation_returns_cancelled_outcome() {
+        use std::fs;
+        use std::sync::atomic::AtomicU64;
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m10_2_agg_cancel_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+        fs::write(base.join("only.txt"), b"hello").expect("write only file");
+
+        let cancel = AtomicBool::new(false);
+        let origin = Instant::now();
+        let mut now = || origin;
+        let mut states = Vec::new();
+        let mut on_progress = |snap: ScanProgress| {
+            states.push(snap.state);
+            // Trigger cancellation after the sole file has been observed, right
+            // before traversal exits into candidate aggregation.
+            if snap.state == ScanProgressState::Scanning && snap.files_observed == 1 {
+                cancel.store(true, Ordering::Release);
+            }
+        };
+
+        let (outcome, live_dir_fds) = {
+            let mut hooks = TestHooks {
+                on_before_stat: &mut |_| {},
+                on_before_dir_open: &mut |_| {},
+                inject_openat2_err: &mut |_, _| None,
+                live_dir_fds: 0,
+                peak_dir_fds: 0,
+            };
+            let outcome = scan_dir_with_progress_clock_with_hooks(
+                &base,
+                &cancel,
+                Duration::ZERO,
+                &mut now,
+                &mut on_progress,
+                Some(&mut hooks),
+            );
+            (outcome, hooks.live_dir_fds)
+        };
+
+        match outcome {
+            ScanOutcome::Cancelled { partial } => {
+                assert_eq!(partial.state, ScanProgressState::Cancelled);
+                assert_eq!(partial.files_observed, 1);
+                assert_eq!(partial.logical_bytes_observed, 5);
+            }
+            other => panic!("expected Cancelled outcome, got {other:?}"),
+        }
+        assert_eq!(live_dir_fds, 0);
+        assert_eq!(states.last().copied(), Some(ScanProgressState::Cancelled));
+    }
+
+    #[test]
+    fn m10_2_progress_mid_traversal_enosys_emits_failed_partial_and_releases_fds() {
+        use std::fs;
+        use std::sync::atomic::AtomicU64;
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m10_2_mid_enosys_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+        fs::write(base.join("a.txt"), b"aaa").expect("write a");
+        fs::write(base.join("b.txt"), b"bbb").expect("write b");
+
+        let cancel = AtomicBool::new(false);
+        let origin = Instant::now();
+        let mut now = || origin;
+        let mut states = Vec::new();
+        let mut on_progress = |snap: ScanProgress| states.push(snap.state);
+
+        let mut entry_calls = 0usize;
+        let (outcome, live_dir_fds) = {
+            let mut hooks = TestHooks {
+                on_before_stat: &mut |_| {},
+                on_before_dir_open: &mut |_| {},
+                inject_openat2_err: &mut |_rel, stage| {
+                    if stage == "entry_meta" {
+                        entry_calls += 1;
+                        if entry_calls == 2 {
+                            return Some(Errno::NOSYS);
+                        }
+                    }
+                    None
+                },
+                live_dir_fds: 0,
+                peak_dir_fds: 0,
+            };
+            let outcome = scan_dir_with_progress_clock_with_hooks(
+                &base,
+                &cancel,
+                Duration::ZERO,
+                &mut now,
+                &mut on_progress,
+                Some(&mut hooks),
+            );
+            (outcome, hooks.live_dir_fds)
+        };
+
+        match outcome {
+            ScanOutcome::Failed { error, partial } => {
+                assert!(matches!(error, ScanError::UnsupportedKernelOrBlocked { .. }));
+                assert_eq!(partial.state, ScanProgressState::Failed);
+                assert_eq!(partial.files_observed, 1);
+                assert_eq!(partial.logical_bytes_observed, 3);
+            }
+            other => panic!("expected Failed outcome, got {other:?}"),
+        }
+        assert_eq!(live_dir_fds, 0);
+        assert_eq!(states.last().copied(), Some(ScanProgressState::Failed));
     }
 }
