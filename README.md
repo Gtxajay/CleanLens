@@ -14,6 +14,12 @@ A read-only Linux filesystem analyzer with descriptor-relative traversal, versio
 
 ---
 
+> **WORK IN PROGRESS — NOT COMPLETE**
+>
+> CleanLens is an unfinished project. Its current implementation is a read-only Linux storage analyzer. Features, usability and product direction are still under development. Do not present it as a finished or production-ready release.
+
+---
+
 ## Why CleanLens?
 
 Most disk-usage tools either follow symlinks blindly, quietly cross mount boundaries, or blur the difference between logical file size, allocated blocks, and hard-linked files. CleanLens is built around **honesty and filesystem safety**:
