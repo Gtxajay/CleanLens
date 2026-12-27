@@ -22,7 +22,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 
-use crate::explain::{EvidenceLevel, explain_folder, format_folder_explanation};
+use crate::explain::{EvidenceLevel, explain_folder};
 use crate::report::escape_for_terminal;
 use crate::scanner::{
     FolderSummary, ScanError, ScanOutcome, ScanProgress, ScanReport, scan_dir_cancellable,
@@ -1193,6 +1193,20 @@ fn append_selected_explanation(details: &mut Vec<Line<'static>>, app: &TuiApp) {
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
     };
+    let display_path = if explanation.rel_path.is_empty() {
+        "/".to_string()
+    } else {
+        escape_for_terminal(&explanation.rel_path)
+    };
+    let mut body = format!(
+        ": {display_path} — {} (Evidence: {})",
+        escape_for_terminal(&explanation.purpose),
+        escape_for_terminal(&explanation.evidence),
+    );
+    if let Some(ref uncertainty) = explanation.uncertainty {
+        body.push_str(" Note: ");
+        body.push_str(&escape_for_terminal(uncertainty));
+    }
     details.push(Line::from(vec![
         Span::styled(
             "Explanation ",
@@ -1202,7 +1216,7 @@ fn append_selected_explanation(details: &mut Vec<Line<'static>>, app: &TuiApp) {
             format!("[{}]", explanation.evidence_level.label()),
             level_style,
         ),
-        Span::raw(format!(": {}", format_folder_explanation(&explanation))),
+        Span::raw(body),
     ]));
 }
 
@@ -1968,6 +1982,31 @@ where
     run_tui_loop(root, terminal, &mut worker, &rx, poll_event)
 }
 
+fn cancel_and_drain_worker(
+    app: &mut TuiApp,
+    mut worker: WorkerGuard,
+    rx: mpsc::Receiver<ScanOutcome>,
+) -> Option<ScanError> {
+    worker.cancel();
+    worker.join();
+    match rx.try_recv() {
+        Ok(outcome) => app.apply_scan_outcome(outcome),
+        Err(TryRecvError::Disconnected) => {
+            app.partial_progress = worker.take_latest_progress();
+            let err = ScanError::Io {
+                path: PathBuf::from(&app.root),
+                message: "scan worker terminated unexpectedly".to_string(),
+            };
+            app.apply_worker_result(Err(err))
+        }
+        Err(TryRecvError::Empty) => {
+            app.partial_progress = worker.take_latest_progress();
+            app.state = TuiScanState::Cancelled;
+            None
+        }
+    }
+}
+
 /// Run the interactive TUI starting on the Dashboard (never auto-scanning).
 pub fn run_tui_interactive_with_backend<B, F>(
     initial_path: Option<&Path>,
@@ -2027,26 +2066,8 @@ where
             let ctrl_c =
                 key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
             if ctrl_c {
-                if let (Some(mut w), Some(rx)) = (worker.take(), outcome_rx.take()) {
-                    w.cancel();
-                    w.join();
-                    match rx.try_recv() {
-                        Ok(outcome) => {
-                            fatal_err = app.apply_scan_outcome(outcome);
-                        }
-                        Err(TryRecvError::Disconnected) => {
-                            app.partial_progress = w.take_latest_progress();
-                            let err = ScanError::Io {
-                                path: PathBuf::from(&app.root),
-                                message: "scan worker terminated unexpectedly".to_string(),
-                            };
-                            fatal_err = app.apply_worker_result(Err(err));
-                        }
-                        Err(TryRecvError::Empty) => {
-                            app.partial_progress = w.take_latest_progress();
-                            app.state = TuiScanState::Cancelled;
-                        }
-                    }
+                if let (Some(w), Some(rx)) = (worker.take(), outcome_rx.take()) {
+                    fatal_err = cancel_and_drain_worker(&mut app, w, rx);
                     let _ = terminal.draw(|frame| render_tui(frame, &app));
                 }
                 break;
@@ -2072,26 +2093,8 @@ where
                 }
                 TuiScanState::Scanning => {
                     if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
-                        if let (Some(mut w), Some(rx)) = (worker.take(), outcome_rx.take()) {
-                            w.cancel();
-                            w.join();
-                            match rx.try_recv() {
-                                Ok(outcome) => {
-                                    fatal_err = app.apply_scan_outcome(outcome);
-                                }
-                                Err(TryRecvError::Disconnected) => {
-                                    app.partial_progress = w.take_latest_progress();
-                                    let err = ScanError::Io {
-                                        path: PathBuf::from(&app.root),
-                                        message: "scan worker terminated unexpectedly".to_string(),
-                                    };
-                                    fatal_err = app.apply_worker_result(Err(err));
-                                }
-                                Err(TryRecvError::Empty) => {
-                                    app.partial_progress = w.take_latest_progress();
-                                    app.state = TuiScanState::Cancelled;
-                                }
-                            }
+                        if let (Some(w), Some(rx)) = (worker.take(), outcome_rx.take()) {
+                            fatal_err = cancel_and_drain_worker(&mut app, w, rx);
                             let _ = terminal.draw(|frame| render_tui(frame, &app));
                         }
                         break;

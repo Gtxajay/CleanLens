@@ -1456,12 +1456,12 @@ fn m10_5b_explanations_confirmed_likely_unknown_and_incomplete() {
     app.toggle_results_view();
     let mut terminal = Terminal::new(TestBackend::new(120, 32)).expect("terminal");
 
-    // etc -> Confirmed
+    // etc -> Confirmed (appears exactly once, no duplicate badge)
     terminal
         .draw(|frame| render_tui(frame, &app))
         .expect("draw etc");
     let etc_text = buffer_text(&terminal);
-    assert!(etc_text.contains("[Confirmed]"));
+    assert_eq!(etc_text.matches("[Confirmed]").count(), 1);
     assert!(!etc_text.to_lowercase().contains("reclaimable"));
 
     // home/alice -> Likely
@@ -1538,4 +1538,137 @@ fn m10_5b_empty_folders_return_to_dashboard_and_narrow_render() {
         .draw(|frame| render_tui(frame, &app))
         .expect("draw cancelled");
     assert!(buffer_text(&terminal).contains("CANCELLED / PARTIAL"));
+}
+
+#[test]
+fn m10_5p_largest_folders_logical_tie_breaker_and_path_order() {
+    let report = ScanReport {
+        file_count: 3,
+        total_bytes: 900,
+        allocated_bytes: 12288,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![],
+        file_sizes: vec![],
+        folders: vec![
+            FolderSummary {
+                path: PathBuf::from("z_small_log"),
+                file_count: 1,
+                logical_bytes: 100,
+                allocated_bytes: 4096,
+                incomplete: false,
+            },
+            FolderSummary {
+                path: PathBuf::from("b_big_log"),
+                file_count: 1,
+                logical_bytes: 500,
+                allocated_bytes: 4096,
+                incomplete: false,
+            },
+            FolderSummary {
+                path: PathBuf::from("a_big_log"),
+                file_count: 1,
+                logical_bytes: 500,
+                allocated_bytes: 4096,
+                incomplete: false,
+            },
+        ],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+
+    let app = TuiApp::new(Path::new("/tmp/ties"), report);
+    let ordered: Vec<&Path> = app
+        .largest_folder_indices
+        .iter()
+        .map(|&i| app.report().unwrap().folders[i].path.as_path())
+        .collect();
+    // Same allocated_bytes (4096): logical_bytes desc (500 before 100), then path asc.
+    assert_eq!(
+        ordered,
+        vec![
+            Path::new("a_big_log"),
+            Path::new("b_big_log"),
+            Path::new("z_small_log"),
+        ]
+    );
+}
+
+#[test]
+fn m10_5p_tab_toggles_non_empty_largest_folders_and_d_cleans_up() {
+    use cleanlens::scanner::{ScanProgress, ScanProgressState};
+    use cleanlens::tui::{ResultsView, TuiScanState};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::time::Duration;
+
+    let report = ScanReport {
+        file_count: 2,
+        total_bytes: 200,
+        allocated_bytes: 8192,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![PathBuf::from("sub/a.txt"), PathBuf::from("b.txt")],
+        file_sizes: vec![
+            FileSizes {
+                logical_bytes: 100,
+                allocated_bytes: 4096,
+            },
+            FileSizes {
+                logical_bytes: 100,
+                allocated_bytes: 4096,
+            },
+        ],
+        folders: vec![
+            FolderSummary {
+                path: PathBuf::new(),
+                file_count: 2,
+                logical_bytes: 200,
+                allocated_bytes: 8192,
+                incomplete: false,
+            },
+            FolderSummary {
+                path: PathBuf::from("sub"),
+                file_count: 1,
+                logical_bytes: 100,
+                allocated_bytes: 4096,
+                incomplete: false,
+            },
+        ],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+
+    let mut app = TuiApp::new(Path::new("/tmp/nav_tab"), report);
+    app.live_progress = Some(ScanProgress {
+        state: ScanProgressState::Completed,
+        files_observed: 2,
+        logical_bytes_observed: 200,
+        allocated_bytes_observed: 8192,
+        skipped_symlinks: 0,
+        skipped_mount_points: 0,
+        errors: 0,
+        elapsed: Duration::from_millis(10),
+        saturated: false,
+    });
+
+    // Tab switches to non-empty LargestFolders view.
+    app.handle_browse_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.results_view, ResultsView::LargestFolders);
+    assert_eq!(app.largest_folder_indices.len(), 2);
+
+    // Move selection in LargestFolders, then press 'd' to return to Dashboard.
+    app.handle_browse_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.largest_selected, 1);
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+
+    assert!(matches!(app.state, TuiScanState::Dashboard { .. }));
+    assert!(app.report().is_none());
+    assert_eq!(app.results_view, ResultsView::Browse);
+    assert!(app.largest_folder_indices.is_empty());
+    assert_eq!(app.largest_selected, 0);
+    assert!(app.browse.entries.is_empty());
+    assert!(app.live_progress.is_none());
+    assert!(app.partial_progress.is_none());
 }
