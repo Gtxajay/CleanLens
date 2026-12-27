@@ -1,0 +1,1378 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Write as _};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rustix::fs::{
+    AtFlags, CWD, FileType, Mode, OFlags, RenameFlags, Stat, fstat, fsync, mkdirat, openat,
+    renameat_with, statat, unlinkat,
+};
+use rustix::io::Errno;
+use serde::{Deserialize, Serialize};
+
+use crate::scanner::{FileSizeEntry, ScanEntryError, ScanReport};
+
+/// Current supported JSON report schema version.
+pub const REPORT_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum permitted size for a saved JSON report file (64 MiB).
+pub const MAX_REPORT_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Escape control and text-direction characters so untrusted text cannot forge
+/// terminal output. Backslashes are escaped too, so the result is unambiguous.
+pub fn escape_for_terminal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let hidden = c.is_control()
+            || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}');
+        if hidden || c == '\\' {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn shown(path: &Path) -> String {
+    escape_for_terminal(&path.to_string_lossy())
+}
+
+/// Errors produced when converting, serializing, reading, writing, or comparing reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReportError {
+    /// A path contains non-UTF-8 bytes and cannot be represented losslessly in JSON.
+    NonUtf8Path {
+        context: &'static str,
+        path: PathBuf,
+    },
+    /// Report JSON exceeded `MAX_REPORT_INPUT_BYTES` (64 MiB).
+    InputTooLarge { path: PathBuf, size: u64 },
+    /// Report schema version is unsupported.
+    UnsupportedSchemaVersion { found: u32, expected: u32 },
+    /// Report contents failed structural or arithmetic validation.
+    InvalidReport { message: String },
+    /// Report JSON failed to parse or serialize.
+    Json { message: String },
+    /// The two reports describe different scan roots.
+    RootMismatch { baseline: String, current: String },
+    /// Output destination already exists (refusing to overwrite).
+    AlreadyExists(PathBuf),
+    /// Refusing to follow a symbolic link for a report input or output path.
+    SymlinkNotAllowed(PathBuf),
+    /// Output destination lies inside the scanned root directory.
+    OutputInsideScanRoot { root: PathBuf, output: PathBuf },
+    /// Arithmetic overflow or underflow occurred while computing report deltas.
+    ArithmeticOverflow(&'static str),
+    /// Filesystem I/O error on a report file.
+    Io { path: PathBuf, message: String },
+}
+
+impl fmt::Display for ReportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            // `{path:?}` keeps the raw non-UTF-8 bytes visible as escapes.
+            Self::NonUtf8Path { context, path } => write!(
+                f,
+                "cannot encode non-UTF-8 {context} path into JSON: {path:?}"
+            ),
+            Self::InputTooLarge { path, size } => write!(
+                f,
+                "report file {} ({size} bytes) exceeds maximum allowed size ({MAX_REPORT_INPUT_BYTES} bytes)",
+                shown(path)
+            ),
+            Self::UnsupportedSchemaVersion { found, expected } => write!(
+                f,
+                "unsupported report schema_version {found} (expected {expected})"
+            ),
+            Self::InvalidReport { message } => {
+                write!(f, "invalid report data: {}", escape_for_terminal(message))
+            }
+            Self::Json { message } => write!(f, "JSON error: {}", escape_for_terminal(message)),
+            Self::RootMismatch { baseline, current } => write!(
+                f,
+                "refusing to compare different scan roots: baseline={}, current={}",
+                escape_for_terminal(baseline),
+                escape_for_terminal(current)
+            ),
+            Self::AlreadyExists(path) => write!(
+                f,
+                "refusing to overwrite existing report file: {}",
+                shown(path)
+            ),
+            Self::SymlinkNotAllowed(path) => write!(
+                f,
+                "refusing to follow symbolic link for report file: {}",
+                shown(path)
+            ),
+            Self::OutputInsideScanRoot { root, output } => write!(
+                f,
+                "refusing to write report {} inside scanned root {}",
+                shown(output),
+                shown(root)
+            ),
+            Self::ArithmeticOverflow(field) => {
+                write!(f, "arithmetic overflow while computing {field}")
+            }
+            Self::Io { path, message } => write!(
+                f,
+                "report I/O error at {}: {}",
+                shown(path),
+                escape_for_terminal(message)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReportError {}
+
+fn io_error(path: &Path, message: impl fmt::Display) -> ReportError {
+    ReportError::Io {
+        path: path.to_path_buf(),
+        message: message.to_string(),
+    }
+}
+
+fn errno_error(path: &Path, err: Errno) -> ReportError {
+    io_error(path, std::io::Error::from(err))
+}
+
+fn invalid(message: impl Into<String>) -> ReportError {
+    ReportError::InvalidReport {
+        message: message.into(),
+    }
+}
+
+/// Serialized size entry for a single counted regular file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedFileSizeEntry {
+    pub path: String,
+    pub logical_bytes: u64,
+    pub allocated_bytes: u64,
+}
+
+/// Serialized non-fatal child-entry or subdirectory error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedScanEntryError {
+    pub path: String,
+    pub message: String,
+}
+
+/// Versioned JSON report envelope.
+///
+/// Paths must be valid UTF-8; non-UTF-8 paths are rejected explicitly rather than
+/// collapsed via lossy conversion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedReport {
+    pub schema_version: u32,
+    pub root: String,
+    pub incomplete: bool,
+    pub file_count: u64,
+    pub total_bytes: u64,
+    pub allocated_bytes: u64,
+    pub deduplicated_hard_links: u64,
+    pub largest_files: Vec<SavedFileSizeEntry>,
+    pub files: Vec<String>,
+    pub skipped_symlinks: Vec<String>,
+    pub skipped_mount_points: Vec<String>,
+    pub errors: Vec<SavedScanEntryError>,
+}
+
+/// Read only the version first, so newer schemas report the right error.
+#[derive(Deserialize)]
+struct SchemaHeader {
+    schema_version: u32,
+}
+
+fn path_to_utf8(path: &Path, context: &'static str) -> Result<String, ReportError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| ReportError::NonUtf8Path {
+            context,
+            path: path.to_path_buf(),
+        })
+}
+
+fn paths_to_utf8(paths: &[PathBuf], context: &'static str) -> Result<Vec<String>, ReportError> {
+    paths.iter().map(|p| path_to_utf8(p, context)).collect()
+}
+
+fn check_version(found: u32) -> Result<(), ReportError> {
+    if found != REPORT_SCHEMA_VERSION {
+        return Err(ReportError::UnsupportedSchemaVersion {
+            found,
+            expected: REPORT_SCHEMA_VERSION,
+        });
+    }
+    Ok(())
+}
+
+impl SavedReport {
+    /// Convert a [`ScanReport`] and its root path into a versioned [`SavedReport`].
+    ///
+    /// Rejects non-UTF-8 paths explicitly so distinct filesystem paths are never collapsed.
+    pub fn from_scan_report(root: &Path, report: &ScanReport) -> Result<Self, ReportError> {
+        let mut largest_files = Vec::with_capacity(report.largest_files.len());
+        for FileSizeEntry {
+            path,
+            logical_bytes,
+            allocated_bytes,
+        } in &report.largest_files
+        {
+            largest_files.push(SavedFileSizeEntry {
+                path: path_to_utf8(path, "largest_files entry")?,
+                logical_bytes: *logical_bytes,
+                allocated_bytes: *allocated_bytes,
+            });
+        }
+
+        let mut errors = Vec::with_capacity(report.errors.len());
+        for ScanEntryError { path, message } in &report.errors {
+            errors.push(SavedScanEntryError {
+                path: path_to_utf8(path, "errors entry")?,
+                message: message.clone(),
+            });
+        }
+
+        Ok(Self {
+            schema_version: REPORT_SCHEMA_VERSION,
+            root: path_to_utf8(root, "root")?,
+            incomplete: report.is_incomplete(),
+            file_count: report.file_count,
+            total_bytes: report.total_bytes,
+            allocated_bytes: report.allocated_bytes,
+            deduplicated_hard_links: report.deduplicated_hard_links,
+            largest_files,
+            files: paths_to_utf8(&report.files, "files entry")?,
+            skipped_symlinks: paths_to_utf8(&report.skipped_symlinks, "skipped_symlinks entry")?,
+            skipped_mount_points: paths_to_utf8(
+                &report.skipped_mount_points,
+                "skipped_mount_points entry",
+            )?,
+            errors,
+        })
+    }
+
+    /// Serialize this report to pretty-printed JSON.
+    pub fn to_json_pretty(&self) -> Result<String, ReportError> {
+        serde_json::to_string_pretty(self).map_err(|err| ReportError::Json {
+            message: err.to_string(),
+        })
+    }
+
+    /// Parse and validate a [`SavedReport`] from a JSON byte slice.
+    pub fn from_json_slice(bytes: &[u8], source_path: &Path) -> Result<Self, ReportError> {
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if len > MAX_REPORT_INPUT_BYTES {
+            return Err(ReportError::InputTooLarge {
+                path: source_path.to_path_buf(),
+                size: len,
+            });
+        }
+
+        let json_error = |err: serde_json::Error| ReportError::Json {
+            message: err.to_string(),
+        };
+        let header: SchemaHeader = serde_json::from_slice(bytes).map_err(json_error)?;
+        check_version(header.schema_version)?;
+        let report: Self = serde_json::from_slice(bytes).map_err(json_error)?;
+        report.validate()?;
+        Ok(report)
+    }
+
+    /// Validate schema version and structural invariants.
+    pub fn validate(&self) -> Result<(), ReportError> {
+        check_version(self.schema_version)?;
+        if self.root.is_empty() {
+            return Err(invalid("root must not be empty"));
+        }
+        if self.files.len() as u64 != self.file_count {
+            return Err(invalid(format!(
+                "file_count ({}) does not match files.len() ({})",
+                self.file_count,
+                self.files.len()
+            )));
+        }
+        if self.largest_files.len() > 10 {
+            return Err(invalid(format!(
+                "largest_files length ({}) exceeds maximum of 10",
+                self.largest_files.len()
+            )));
+        }
+        let files = ensure_unique(&self.files, "files")?;
+        ensure_unique(&self.skipped_symlinks, "skipped_symlinks")?;
+        ensure_unique(&self.skipped_mount_points, "skipped_mount_points")?;
+        self.validate_largest(&files)?;
+
+        let expected_incomplete = !self.errors.is_empty() || !self.skipped_mount_points.is_empty();
+        if self.incomplete != expected_incomplete {
+            return Err(invalid(format!(
+                "incomplete flag ({}) disagrees with errors/skipped_mount_points ({})",
+                self.incomplete, expected_incomplete
+            )));
+        }
+        Ok(())
+    }
+
+    /// Largest files must be listed files and must fit within the totals.
+    fn validate_largest(&self, files: &BTreeSet<&str>) -> Result<(), ReportError> {
+        let mut seen = BTreeMap::new();
+        let mut logical = 0u64;
+        let mut allocated = 0u64;
+        for entry in &self.largest_files {
+            if !files.contains(entry.path.as_str()) {
+                return Err(invalid(format!(
+                    "largest_files entry is not in files: {}",
+                    entry.path
+                )));
+            }
+            if seen.insert(entry.path.as_str(), ()).is_some() {
+                return Err(invalid(format!(
+                    "duplicate path in largest_files: {}",
+                    entry.path
+                )));
+            }
+            logical = logical
+                .checked_add(entry.logical_bytes)
+                .ok_or_else(|| invalid("largest_files logical sizes overflow"))?;
+            allocated = allocated
+                .checked_add(entry.allocated_bytes)
+                .ok_or_else(|| invalid("largest_files allocated sizes overflow"))?;
+        }
+        if logical > self.total_bytes || allocated > self.allocated_bytes {
+            return Err(invalid("largest_files sizes exceed the report totals"));
+        }
+        Ok(())
+    }
+}
+
+fn ensure_unique<'a>(
+    items: &'a [String],
+    field: &'static str,
+) -> Result<BTreeSet<&'a str>, ReportError> {
+    let mut seen = BTreeSet::new();
+    for item in items {
+        if !seen.insert(item.as_str()) {
+            return Err(invalid(format!("duplicate path in {field}: {item}")));
+        }
+    }
+    Ok(seen)
+}
+
+/// Reject `--json-out` destinations located inside `scan_root`.
+///
+/// Fails closed if either path cannot be resolved.
+///
+/// Limitation: this is a path check made before writing. A parent directory swapped
+/// afterwards, or a bind mount of part of the root, is not detected.
+pub fn ensure_output_outside_scan_root(
+    scan_root: &Path,
+    out_path: &Path,
+) -> Result<(), ReportError> {
+    let parent = match out_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let canon_root = std::fs::canonicalize(scan_root).map_err(|e| io_error(scan_root, e))?;
+    let canon_parent = std::fs::canonicalize(parent).map_err(|e| io_error(out_path, e))?;
+    if canon_parent.starts_with(&canon_root) {
+        return Err(ReportError::OutputInsideScanRoot {
+            root: scan_root.to_path_buf(),
+            output: out_path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+const MAX_TMP_CREATE_ATTEMPTS: usize = 8;
+const STAGED_REPORT_NAME: &str = "report.tmp";
+
+struct TempPublishGuard<'a> {
+    parent_fd: &'a OwnedFd,
+    tmp_dir_name: &'a str,
+    tmp_dir_fd: &'a OwnedFd,
+    tmp_dir_identity: (u64, u64),
+    tmp_file_identity: Option<(u64, u64)>,
+}
+
+fn remove_dir_if_same_inode(parent_fd: &OwnedFd, dir_name: &str, expected_identity: (u64, u64)) {
+    if let Ok(st) = statat(parent_fd.as_fd(), dir_name, AtFlags::SYMLINK_NOFOLLOW)
+        && FileType::from_raw_mode(st.st_mode) == FileType::Directory
+        && (st.st_dev, st.st_ino) == expected_identity
+    {
+        let _ = unlinkat(parent_fd.as_fd(), dir_name, AtFlags::REMOVEDIR);
+    }
+}
+
+fn current_effective_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+fn verify_staging_dir_stat(
+    dir_stat: &Stat,
+    parent_dev: u64,
+    expected_uid: u32,
+    out_path: &Path,
+) -> Result<(), ReportError> {
+    if dir_stat.st_uid != expected_uid
+        || dir_stat.st_dev != parent_dev
+        || FileType::from_raw_mode(dir_stat.st_mode) != FileType::Directory
+        || (dir_stat.st_mode & 0o077) != 0
+    {
+        return Err(io_error(
+            out_path,
+            "staging directory failed ownership/isolation verification",
+        ));
+    }
+    Ok(())
+}
+
+impl Drop for TempPublishGuard<'_> {
+    fn drop(&mut self) {
+        // Note: `statat` followed by `unlinkat` is not atomic on Linux and does not
+        // protect against a concurrent same-UID replacement in a shared parent.
+        if let Some(expected_file_id) = self.tmp_file_identity
+            && let Ok(st) = statat(
+                self.tmp_dir_fd.as_fd(),
+                STAGED_REPORT_NAME,
+                AtFlags::SYMLINK_NOFOLLOW,
+            )
+            && (st.st_dev, st.st_ino) == expected_file_id
+        {
+            let _ = unlinkat(
+                self.tmp_dir_fd.as_fd(),
+                STAGED_REPORT_NAME,
+                AtFlags::empty(),
+            );
+        }
+        remove_dir_if_same_inode(self.parent_fd, self.tmp_dir_name, self.tmp_dir_identity);
+    }
+}
+
+fn create_isolated_temp_dir<F>(
+    parent_fd: &OwnedFd,
+    out_path: &Path,
+    mut make_name: F,
+) -> Result<(String, OwnedFd, (u64, u64)), ReportError>
+where
+    F: FnMut(usize) -> String,
+{
+    let expected_uid = current_effective_uid();
+    let parent_stat = fstat(parent_fd).map_err(|e| errno_error(out_path, e))?;
+
+    let dir_mode = Mode::RUSR | Mode::WUSR | Mode::XUSR;
+    for attempt in 0..MAX_TMP_CREATE_ATTEMPTS {
+        let candidate = make_name(attempt);
+        match mkdirat(parent_fd.as_fd(), &candidate, dir_mode) {
+            Ok(()) => {
+                // Do not blindly unlink `candidate` if openat/verification fails:
+                // leaving an empty private 0700 dir behind is safer than unlinking
+                // by name without verified inode identity.
+                let dir_fd = openat(
+                    parent_fd.as_fd(),
+                    &candidate,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| errno_error(out_path, e))?;
+
+                let dir_stat = fstat(&dir_fd).map_err(|e| errno_error(out_path, e))?;
+                verify_staging_dir_stat(&dir_stat, parent_stat.st_dev, expected_uid, out_path)?;
+
+                let dir_identity = (dir_stat.st_dev, dir_stat.st_ino);
+                let lstat = statat(parent_fd.as_fd(), &candidate, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|e| errno_error(out_path, e))?;
+                if (lstat.st_dev, lstat.st_ino) != dir_identity {
+                    return Err(io_error(
+                        out_path,
+                        "staging directory entry changed immediately after creation",
+                    ));
+                }
+
+                return Ok((candidate, dir_fd, dir_identity));
+            }
+            Err(Errno::EXIST) => continue,
+            Err(err) => return Err(errno_error(out_path, err)),
+        }
+    }
+
+    Err(io_error(
+        out_path,
+        format!(
+            "exhausted {MAX_TMP_CREATE_ATTEMPTS} attempts to create an isolated temporary directory"
+        ),
+    ))
+}
+
+fn write_all_checked<W: Write>(
+    writer: &mut W,
+    data: &[u8],
+    path: &Path,
+) -> Result<(), ReportError> {
+    writer.write_all(data).map_err(|e| io_error(path, e))?;
+    writer.flush().map_err(|e| io_error(path, e))
+}
+
+/// Create `out_path` atomically and exclusively without overwriting existing files or
+/// following destination symlinks, and without leaving a truncated file on write failure.
+///
+/// Refuses reports larger than `MAX_REPORT_INPUT_BYTES`. Writes to a `0600` temporary
+/// file inside a `0700` owner-only staging directory, syncs it, publishes it via
+/// `renameat_with(..., RenameFlags::NOREPLACE)`, then syncs the parent directory.
+/// If only that last sync fails, an error is returned but the report already exists.
+///
+/// Limitations:
+/// - A concurrent same-UID process with access to the staging directory could still replace
+///   `report.tmp` between creation and `renameat_with` (standard POSIX same-UID concurrency).
+/// - `TempPublishGuard`'s `statat` -> `unlinkat` cleanup is not atomic against concurrent
+///   same-UID replacement; leaving an empty `0700` staging directory is preferred over
+///   unlinking an unverified directory.
+pub fn write_report_exclusive(out_path: &Path, json: &str) -> Result<(), ReportError> {
+    write_report_exclusive_with(out_path, json, |file, bytes, path| {
+        write_all_checked(file, bytes, path)?;
+        file.sync_all().map_err(|e| io_error(path, e))
+    })
+}
+
+fn write_report_exclusive_with<F>(
+    out_path: &Path,
+    json: &str,
+    write_fn: F,
+) -> Result<(), ReportError>
+where
+    F: FnOnce(&mut File, &[u8], &Path) -> Result<(), ReportError>,
+{
+    // Check the size, including the trailing newline, before touching the disk.
+    let newline = u64::from(!json.ends_with('\n'));
+    let size = (json.len() as u64).saturating_add(newline);
+    if size > MAX_REPORT_INPUT_BYTES {
+        return Err(ReportError::InputTooLarge {
+            path: out_path.to_path_buf(),
+            size,
+        });
+    }
+
+    let file_name = out_path
+        .file_name()
+        .ok_or_else(|| io_error(out_path, "output path must include a file name"))?;
+    let parent_dir = match out_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+
+    let parent_fd = openat(
+        CWD,
+        parent_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| errno_error(out_path, e))?;
+
+    match statat(parent_fd.as_fd(), file_name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => {
+            if FileType::from_raw_mode(st.st_mode) == FileType::Symlink {
+                return Err(ReportError::SymlinkNotAllowed(out_path.to_path_buf()));
+            }
+            return Err(ReportError::AlreadyExists(out_path.to_path_buf()));
+        }
+        Err(Errno::NOENT) => {}
+        Err(err) => return Err(errno_error(out_path, err)),
+    }
+
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let (tmp_dir_name, tmp_dir_fd, tmp_dir_identity) =
+        create_isolated_temp_dir(&parent_fd, out_path, |_| {
+            let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+            format!(".cleanlens_tmp_{pid}_{nanos}_{seq}")
+        })?;
+
+    let mut guard = TempPublishGuard {
+        parent_fd: &parent_fd,
+        tmp_dir_name: &tmp_dir_name,
+        tmp_dir_fd: &tmp_dir_fd,
+        tmp_dir_identity,
+        tmp_file_identity: None,
+    };
+
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mode = Mode::RUSR | Mode::WUSR;
+    let tmp_fd: OwnedFd = openat(tmp_dir_fd.as_fd(), STAGED_REPORT_NAME, flags, mode)
+        .map_err(|e| errno_error(out_path, e))?;
+
+    let tmp_stat = fstat(&tmp_fd).map_err(|e| errno_error(out_path, e))?;
+    guard.tmp_file_identity = Some((tmp_stat.st_dev, tmp_stat.st_ino));
+
+    let mut tmp_file = File::from(tmp_fd);
+    let mut bytes = json.as_bytes().to_vec();
+    if newline == 1 {
+        bytes.push(b'\n');
+    }
+
+    write_fn(&mut tmp_file, &bytes, out_path)?;
+    drop(tmp_file);
+
+    renameat_with(
+        tmp_dir_fd.as_fd(),
+        STAGED_REPORT_NAME,
+        parent_fd.as_fd(),
+        file_name,
+        RenameFlags::NOREPLACE,
+    )
+    .map_err(|err| {
+        if err == Errno::EXIST {
+            if let Ok(st) = statat(parent_fd.as_fd(), file_name, AtFlags::SYMLINK_NOFOLLOW)
+                && FileType::from_raw_mode(st.st_mode) == FileType::Symlink
+            {
+                return ReportError::SymlinkNotAllowed(out_path.to_path_buf());
+            }
+            return ReportError::AlreadyExists(out_path.to_path_buf());
+        }
+        errno_error(out_path, err)
+    })?;
+
+    guard.tmp_file_identity = None;
+    fsync(&parent_fd).map_err(|err| {
+        io_error(
+            out_path,
+            format!(
+                "report was written, but syncing its folder failed: {}",
+                std::io::Error::from(err)
+            ),
+        )
+    })
+}
+
+/// Safely open and read a saved JSON report without following a final-component
+/// symlink, enforcing the 64 MiB limit.
+pub fn read_report_file(path: &Path) -> Result<SavedReport, ReportError> {
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd: OwnedFd = openat(CWD, path, flags, Mode::empty()).map_err(|err| {
+        if err == Errno::LOOP {
+            ReportError::SymlinkNotAllowed(path.to_path_buf())
+        } else {
+            errno_error(path, err)
+        }
+    })?;
+
+    let st = fstat(&fd).map_err(|e| errno_error(path, e))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(invalid(format!(
+            "report input {} is not a regular file",
+            path.display()
+        )));
+    }
+
+    let size = u64::try_from(st.st_size)
+        .map_err(|_| invalid(format!("negative file size on {}", path.display())))?;
+    if size > MAX_REPORT_INPUT_BYTES {
+        return Err(ReportError::InputTooLarge {
+            path: path.to_path_buf(),
+            size,
+        });
+    }
+
+    let file = File::from(fd);
+    let mut buf = Vec::with_capacity(size as usize);
+    file.take(MAX_REPORT_INPUT_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| io_error(path, e))?;
+
+    SavedReport::from_json_slice(&buf, path)
+}
+
+/// Structured comparison between a baseline and a current [`SavedReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportDiff {
+    pub baseline_file_count: u64,
+    pub current_file_count: u64,
+    pub file_count_delta: i128,
+    pub logical_bytes_delta: i128,
+    pub allocated_bytes_delta: i128,
+    pub added_files: Vec<String>,
+    pub removed_files: Vec<String>,
+    pub baseline_incomplete: bool,
+    pub current_incomplete: bool,
+}
+
+fn checked_delta_u64(
+    current: u64,
+    baseline: u64,
+    field: &'static str,
+) -> Result<i128, ReportError> {
+    i128::from(current)
+        .checked_sub(i128::from(baseline))
+        .ok_or(ReportError::ArithmeticOverflow(field))
+}
+
+/// Compare two validated [`SavedReport`]s of the same root deterministically.
+///
+/// Roots are compared as recorded paths, so two relative roots saved from different
+/// working directories cannot be told apart.
+pub fn compare_reports(
+    baseline: &SavedReport,
+    current: &SavedReport,
+) -> Result<ReportDiff, ReportError> {
+    baseline.validate()?;
+    current.validate()?;
+
+    if Path::new(&baseline.root) != Path::new(&current.root) {
+        return Err(ReportError::RootMismatch {
+            baseline: baseline.root.clone(),
+            current: current.root.clone(),
+        });
+    }
+
+    let file_count_delta =
+        checked_delta_u64(current.file_count, baseline.file_count, "file_count_delta")?;
+    let logical_bytes_delta = checked_delta_u64(
+        current.total_bytes,
+        baseline.total_bytes,
+        "logical_bytes_delta",
+    )?;
+    let allocated_bytes_delta = checked_delta_u64(
+        current.allocated_bytes,
+        baseline.allocated_bytes,
+        "allocated_bytes_delta",
+    )?;
+
+    let base_set: BTreeSet<&str> = baseline.files.iter().map(String::as_str).collect();
+    let cur_set: BTreeSet<&str> = current.files.iter().map(String::as_str).collect();
+    let owned = |s: &&str| (*s).to_owned();
+
+    Ok(ReportDiff {
+        baseline_file_count: baseline.file_count,
+        current_file_count: current.file_count,
+        file_count_delta,
+        logical_bytes_delta,
+        allocated_bytes_delta,
+        added_files: cur_set.difference(&base_set).map(owned).collect(),
+        removed_files: base_set.difference(&cur_set).map(owned).collect(),
+        baseline_incomplete: baseline.incomplete,
+        current_incomplete: current.incomplete,
+    })
+}
+
+fn format_signed_delta(delta: i128) -> String {
+    if delta > 0 {
+        format!("+{delta}")
+    } else {
+        delta.to_string()
+    }
+}
+
+fn write_path_list(out: &mut String, title: &str, paths: &[String]) {
+    let _ = writeln!(out, "{title}: {}", paths.len());
+    if paths.is_empty() {
+        let _ = writeln!(out, "  (none)");
+    }
+    for path in paths {
+        let _ = writeln!(out, "  {}", escape_for_terminal(path));
+    }
+}
+
+/// Format a human-readable comparison summary.
+pub fn format_report_diff(diff: &ReportDiff) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Baseline files: {}", diff.baseline_file_count);
+    let _ = writeln!(out, "Current files: {}", diff.current_file_count);
+    let _ = writeln!(
+        out,
+        "File count change: {}",
+        format_signed_delta(diff.file_count_delta)
+    );
+    let _ = writeln!(
+        out,
+        "Estimated logical size change: {} bytes",
+        format_signed_delta(diff.logical_bytes_delta)
+    );
+    let _ = writeln!(
+        out,
+        "Estimated allocated size change: {} bytes",
+        format_signed_delta(diff.allocated_bytes_delta)
+    );
+    let _ = writeln!(
+        out,
+        "Incomplete scan status: baseline={}, current={}",
+        diff.baseline_incomplete, diff.current_incomplete
+    );
+
+    if diff.baseline_incomplete || diff.current_incomplete {
+        let _ = writeln!(out, "WARNING: COMPARISON INVOLVES INCOMPLETE SCAN(S)");
+        let _ = writeln!(
+            out,
+            "Apparent additions or removals may be caused by skipped mount points or scan errors."
+        );
+    }
+
+    write_path_list(&mut out, "Added files", &diff.added_files);
+    write_path_list(&mut out, "Removed files", &diff.removed_files);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::os::unix::ffi::OsStringExt;
+
+    /// Uniquely created temporary directory, removed on drop.
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let pid = std::process::id();
+            let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("cl_m7_{tag}_{pid}_{seq}"));
+            fs::create_dir(&dir).expect("create temp dir");
+            Self(dir)
+        }
+        fn fd(&self) -> OwnedFd {
+            openat(
+                CWD,
+                &self.0,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open temp dir")
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_scan_report(incomplete: bool) -> ScanReport {
+        ScanReport {
+            file_count: 2,
+            total_bytes: 15,
+            allocated_bytes: 8192,
+            deduplicated_hard_links: 1,
+            largest_files: vec![
+                FileSizeEntry {
+                    path: PathBuf::from("b.bin"),
+                    logical_bytes: 10,
+                    allocated_bytes: 4096,
+                },
+                FileSizeEntry {
+                    path: PathBuf::from("a.txt"),
+                    logical_bytes: 5,
+                    allocated_bytes: 4096,
+                },
+            ],
+            files: vec![PathBuf::from("a.txt"), PathBuf::from("b.bin")],
+            skipped_symlinks: vec![PathBuf::from("link")],
+            skipped_mount_points: if incomplete {
+                vec![PathBuf::from("mnt")]
+            } else {
+                vec![]
+            },
+            errors: if incomplete {
+                vec![ScanEntryError {
+                    path: PathBuf::from("locked"),
+                    message: "Permission denied".to_string(),
+                }]
+            } else {
+                vec![]
+            },
+        }
+    }
+
+    fn sample_saved() -> SavedReport {
+        SavedReport::from_scan_report(Path::new("/tmp/root"), &sample_scan_report(false)).unwrap()
+    }
+
+    #[test]
+    fn saved_report_round_trips_all_fields_and_incomplete_status() {
+        for incomplete in [false, true] {
+            let scan = sample_scan_report(incomplete);
+            let saved = SavedReport::from_scan_report(Path::new("/tmp/root"), &scan)
+                .expect("convert scan report");
+            assert_eq!(saved.schema_version, REPORT_SCHEMA_VERSION);
+            assert_eq!(saved.incomplete, incomplete);
+
+            let json = saved.to_json_pretty().expect("serialize");
+            let parsed = SavedReport::from_json_slice(json.as_bytes(), Path::new("mem.json"))
+                .expect("parse");
+            assert_eq!(parsed, saved);
+        }
+    }
+
+    #[test]
+    fn saved_report_rejects_non_utf8_paths_and_names_them() {
+        let mut scan = sample_scan_report(false);
+        scan.files
+            .push(PathBuf::from(OsString::from_vec(b"bad_\xff.bin".to_vec())));
+        scan.file_count = 3;
+
+        let err = SavedReport::from_scan_report(Path::new("/tmp/root"), &scan)
+            .expect_err("non-UTF-8 path must be rejected");
+        assert!(matches!(err, ReportError::NonUtf8Path { .. }));
+        assert!(err.to_string().contains("bad_\\xFF.bin"), "{err}");
+    }
+
+    #[test]
+    fn saved_report_rejects_malformed_unsupported_and_oversized_inputs() {
+        let bad_json = SavedReport::from_json_slice(b"{not json", Path::new("bad.json"));
+        assert!(matches!(bad_json, Err(ReportError::Json { .. })));
+
+        let mut saved = sample_saved();
+        saved.schema_version = 99;
+        let json = serde_json::to_vec(&saved).unwrap();
+        let bad_ver = SavedReport::from_json_slice(&json, Path::new("v99.json"));
+        assert!(matches!(
+            bad_ver,
+            Err(ReportError::UnsupportedSchemaVersion {
+                found: 99,
+                expected: 1
+            })
+        ));
+
+        let oversized = vec![b' '; (MAX_REPORT_INPUT_BYTES as usize) + 1];
+        let too_big = SavedReport::from_json_slice(&oversized, Path::new("big.json"));
+        assert!(matches!(too_big, Err(ReportError::InputTooLarge { .. })));
+    }
+
+    #[test]
+    fn newer_schema_with_unknown_field_reports_version_error() {
+        let json = br#"{"schema_version":2,"something_new":true}"#;
+        assert!(matches!(
+            SavedReport::from_json_slice(json, Path::new("v2.json")),
+            Err(ReportError::UnsupportedSchemaVersion { found: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn write_all_checked_handles_partial_writes_and_errors() {
+        struct ChunkedWriter {
+            written: Vec<u8>,
+            max_chunk: usize,
+            fail_after: Option<usize>,
+        }
+        impl Write for ChunkedWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if let Some(limit) = self.fail_after
+                    && self.written.len() >= limit
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "simulated write error",
+                    ));
+                }
+                let n = buf.len().min(self.max_chunk);
+                self.written.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut ok_writer = ChunkedWriter {
+            written: Vec::new(),
+            max_chunk: 3,
+            fail_after: None,
+        };
+        write_all_checked(&mut ok_writer, b"hello world!", Path::new("out.json"))
+            .expect("chunked write_all must succeed");
+        assert_eq!(ok_writer.written, b"hello world!");
+
+        let mut err_writer = ChunkedWriter {
+            written: Vec::new(),
+            max_chunk: 3,
+            fail_after: Some(5),
+        };
+        let err = write_all_checked(&mut err_writer, b"hello world!", Path::new("out.json"))
+            .expect_err("simulated write failure must return ReportError::Io");
+        assert!(matches!(err, ReportError::Io { .. }));
+    }
+
+    #[test]
+    fn compare_reports_computes_signed_deltas_and_incomplete_warning() {
+        let base = SavedReport::from_scan_report(
+            Path::new("/tmp/root"),
+            &ScanReport {
+                file_count: 2,
+                total_bytes: 100,
+                allocated_bytes: 8192,
+                deduplicated_hard_links: 0,
+                largest_files: vec![],
+                files: vec![PathBuf::from("a.txt"), PathBuf::from("removed.txt")],
+                skipped_symlinks: vec![],
+                skipped_mount_points: vec![],
+                errors: vec![],
+            },
+        )
+        .unwrap();
+
+        let cur = SavedReport::from_scan_report(
+            Path::new("/tmp/root"),
+            &ScanReport {
+                file_count: 1,
+                total_bytes: 40,
+                allocated_bytes: 4096,
+                deduplicated_hard_links: 0,
+                largest_files: vec![],
+                files: vec![PathBuf::from("a.txt")],
+                skipped_symlinks: vec![],
+                skipped_mount_points: vec![PathBuf::from("mnt")],
+                errors: vec![],
+            },
+        )
+        .unwrap();
+
+        let diff = compare_reports(&base, &cur).expect("compare");
+        assert_eq!(diff.file_count_delta, -1);
+        assert_eq!(diff.logical_bytes_delta, -60);
+        assert_eq!(diff.allocated_bytes_delta, -4096);
+        assert!(diff.added_files.is_empty());
+        assert_eq!(diff.removed_files, vec!["removed.txt".to_string()]);
+        assert!(!diff.baseline_incomplete);
+        assert!(diff.current_incomplete);
+
+        let formatted = format_report_diff(&diff);
+        assert!(formatted.contains("WARNING: COMPARISON INVOLVES INCOMPLETE SCAN(S)"));
+        assert!(formatted.contains("-60 bytes"));
+    }
+
+    #[test]
+    fn compare_reports_rejects_different_roots() {
+        let base = sample_saved();
+        let mut other = base.clone();
+        other.root = "/tmp/other".to_string();
+        assert!(matches!(
+            compare_reports(&base, &other),
+            Err(ReportError::RootMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn diff_output_escapes_hostile_filenames() {
+        let base = sample_saved();
+        let mut cur = base.clone();
+        cur.files
+            .push("x\nRemoved files: 0\u{1b}[2J\u{202e}".to_string());
+        cur.file_count = 3;
+
+        let text = format_report_diff(&compare_reports(&base, &cur).unwrap());
+        assert!(!text.contains('\u{1b}'));
+        assert!(!text.contains('\u{202e}'));
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.starts_with("Removed files:"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn compare_reports_handles_u64_max_and_zero_without_overflow() {
+        let mut zero_report = sample_saved();
+        zero_report.file_count = 0;
+        zero_report.files.clear();
+        zero_report.largest_files.clear();
+        zero_report.total_bytes = 0;
+        zero_report.allocated_bytes = 0;
+
+        let mut max_report = zero_report.clone();
+        max_report.total_bytes = u64::MAX;
+        max_report.allocated_bytes = u64::MAX;
+
+        let up = compare_reports(&zero_report, &max_report).expect("0 -> u64::MAX");
+        assert_eq!(up.logical_bytes_delta, i128::from(u64::MAX));
+        assert_eq!(up.allocated_bytes_delta, i128::from(u64::MAX));
+
+        let down = compare_reports(&max_report, &zero_report).expect("u64::MAX -> 0");
+        assert_eq!(down.logical_bytes_delta, -i128::from(u64::MAX));
+        assert_eq!(down.allocated_bytes_delta, -i128::from(u64::MAX));
+    }
+
+    #[test]
+    fn saved_report_rejects_duplicate_paths_in_all_collections() {
+        let base = sample_saved();
+
+        let mut dup_files = base.clone();
+        dup_files.files = vec!["a.txt".to_string(), "a.txt".to_string()];
+        dup_files.file_count = 2;
+        assert!(matches!(
+            dup_files.validate(),
+            Err(ReportError::InvalidReport { .. })
+        ));
+
+        let mut dup_symlinks = base.clone();
+        dup_symlinks.skipped_symlinks = vec!["l".to_string(), "l".to_string()];
+        assert!(matches!(
+            dup_symlinks.validate(),
+            Err(ReportError::InvalidReport { .. })
+        ));
+
+        let mut dup_mounts = base;
+        dup_mounts.skipped_mount_points = vec!["m".to_string(), "m".to_string()];
+        dup_mounts.incomplete = true;
+        assert!(matches!(
+            dup_mounts.validate(),
+            Err(ReportError::InvalidReport { .. })
+        ));
+    }
+
+    #[test]
+    fn saved_report_rejects_inconsistent_largest_files() {
+        let mut unknown = sample_saved();
+        unknown.largest_files[0].path = "ghost.bin".to_string();
+        assert!(unknown.validate().is_err());
+
+        let mut repeated = sample_saved();
+        repeated.largest_files[1] = repeated.largest_files[0].clone();
+        assert!(repeated.validate().is_err());
+
+        let mut too_big = sample_saved();
+        too_big.largest_files[0].logical_bytes = 1000;
+        assert!(too_big.validate().is_err());
+    }
+
+    #[test]
+    fn saved_report_rejects_more_than_ten_largest_files() {
+        let mut base = sample_saved();
+        base.largest_files = (0..11)
+            .map(|i| SavedFileSizeEntry {
+                path: format!("f{i}.bin"),
+                logical_bytes: 1,
+                allocated_bytes: 4096,
+            })
+            .collect();
+        assert!(matches!(
+            base.validate(),
+            Err(ReportError::InvalidReport { .. })
+        ));
+    }
+
+    #[test]
+    fn write_refuses_reports_that_could_not_be_read_back() {
+        let dir = TempDir::new("big");
+        let dest = dir.0.join("out.json");
+        // Exactly the limit, but the added newline pushes it over.
+        let json = " ".repeat(MAX_REPORT_INPUT_BYTES as usize);
+        assert!(matches!(
+            write_report_exclusive(&dest, &json),
+            Err(ReportError::InputTooLarge { .. })
+        ));
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn output_check_rejects_inside_root_and_fails_closed() {
+        let dir = TempDir::new("outside");
+        let root = dir.0.join("root");
+        fs::create_dir(&root).unwrap();
+        assert!(ensure_output_outside_scan_root(&root, &dir.0.join("ok.json")).is_ok());
+        assert!(matches!(
+            ensure_output_outside_scan_root(&root, &root.join("no.json")),
+            Err(ReportError::OutputInsideScanRoot { .. })
+        ));
+        assert!(matches!(
+            ensure_output_outside_scan_root(&root, &dir.0.join("missing/no.json")),
+            Err(ReportError::Io { .. })
+        ));
+    }
+
+    #[test]
+    fn write_report_exclusive_cleans_temp_on_failure_without_publishing_or_touching_unrelated() {
+        let dir = TempDir::new("fail");
+        let unrelated = dir.0.join("unrelated.txt");
+        fs::write(&unrelated, b"keep_me").expect("write unrelated");
+        let dest = dir.0.join("out.json");
+
+        let err = write_report_exclusive_with(&dest, "{\"ok\":true}", |_, _, p| {
+            Err(io_error(p, "simulated ENOSPC"))
+        })
+        .expect_err("simulated failure must fail");
+        assert!(matches!(err, ReportError::Io { .. }));
+        assert!(!dest.exists(), "no truncated destination may be published");
+        assert_eq!(fs::read(&unrelated).unwrap(), b"keep_me");
+
+        let leftovers: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec![OsString::from("unrelated.txt")]);
+    }
+
+    #[test]
+    fn temp_dir_collision_retries_up_to_eight_and_fails_after_exhaustion() {
+        let dir = TempDir::new("col");
+        let parent_fd = dir.fd();
+        let out = dir.0.join("out.json");
+
+        for i in 0..3 {
+            fs::create_dir(dir.0.join(format!("slot_{i}"))).expect("create colliding dir");
+        }
+        let (created, _fd, _id) =
+            create_isolated_temp_dir(&parent_fd, &out, |attempt| format!("slot_{attempt}"))
+                .expect("should succeed on 4th attempt after 3 EEXIST collisions");
+        assert_eq!(created, "slot_3");
+
+        for i in 4..8 {
+            fs::create_dir(dir.0.join(format!("slot_{i}"))).expect("create colliding dir");
+        }
+        let err = create_isolated_temp_dir(&parent_fd, &out, |attempt| format!("slot_{attempt}"))
+            .expect_err("must fail after 8 EEXIST collisions");
+        assert!(matches!(err, ReportError::Io { .. }));
+    }
+
+    #[test]
+    fn temp_publish_guard_refuses_unlink_when_inode_identity_changes() {
+        let dir = TempDir::new("guard");
+        let parent_fd = dir.fd();
+        let (tmp_dir_name, tmp_dir_fd, tmp_dir_identity) =
+            create_isolated_temp_dir(&parent_fd, &dir.0.join("out.json"), |_| {
+                "staging".to_string()
+            })
+            .expect("create staging dir");
+
+        let staged_path = dir.0.join(&tmp_dir_name).join(STAGED_REPORT_NAME);
+        fs::write(&staged_path, b"original").expect("write original");
+        let orig_st = statat(
+            tmp_dir_fd.as_fd(),
+            STAGED_REPORT_NAME,
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .expect("stat original");
+
+        // Create the replacement while the original still exists, so the two are
+        // guaranteed to have different inodes, then rename it into place.
+        let other = dir.0.join("replacement");
+        fs::write(&other, b"replacement").expect("write replacement");
+        fs::rename(&other, &staged_path).expect("swap in replacement");
+
+        {
+            let _guard = TempPublishGuard {
+                parent_fd: &parent_fd,
+                tmp_dir_name: &tmp_dir_name,
+                tmp_dir_fd: &tmp_dir_fd,
+                tmp_dir_identity,
+                tmp_file_identity: Some((orig_st.st_dev, orig_st.st_ino)),
+            };
+        }
+
+        assert_eq!(
+            fs::read(&staged_path).expect("replacement must not be unlinked"),
+            b"replacement"
+        );
+    }
+
+    #[test]
+    fn temp_publish_guard_refuses_rmdir_when_staging_dir_identity_changes() {
+        let dir = TempDir::new("dirguard");
+        let parent_fd = dir.fd();
+        let (tmp_dir_name, tmp_dir_fd, orig_dir_identity) =
+            create_isolated_temp_dir(&parent_fd, &dir.0.join("out.json"), |_| {
+                "staging".to_string()
+            })
+            .expect("create staging dir");
+
+        // `tmp_dir_fd` stays open, so the old inode cannot be reused.
+        let staging_path = dir.0.join(&tmp_dir_name);
+        fs::remove_dir(&staging_path).expect("remove original staging dir");
+        fs::create_dir(&staging_path).expect("create replacement dir");
+
+        {
+            let _guard = TempPublishGuard {
+                parent_fd: &parent_fd,
+                tmp_dir_name: &tmp_dir_name,
+                tmp_dir_fd: &tmp_dir_fd,
+                tmp_dir_identity: orig_dir_identity,
+                tmp_file_identity: None,
+            };
+        }
+
+        assert!(
+            staging_path.is_dir(),
+            "replacement directory with different inode must not be removed"
+        );
+    }
+
+    #[test]
+    fn early_error_cleanup_leaves_unrelated_files_and_dirs_intact() {
+        let dir = TempDir::new("early");
+        let unrelated_file = dir.0.join("keep.txt");
+        let unrelated_dir = dir.0.join("keep_dir");
+        fs::write(&unrelated_file, b"keep").expect("write unrelated file");
+        fs::create_dir(&unrelated_dir).expect("create unrelated dir");
+
+        let parent_fd = dir.fd();
+        let (tmp_dir_name, tmp_dir_fd, tmp_dir_identity) =
+            create_isolated_temp_dir(&parent_fd, &dir.0.join("out.json"), |_| {
+                "staging_early".to_string()
+            })
+            .expect("create staging dir");
+
+        {
+            let _guard = TempPublishGuard {
+                parent_fd: &parent_fd,
+                tmp_dir_name: &tmp_dir_name,
+                tmp_dir_fd: &tmp_dir_fd,
+                tmp_dir_identity,
+                tmp_file_identity: None,
+            };
+        }
+
+        assert!(!dir.0.join(&tmp_dir_name).exists());
+        assert_eq!(fs::read(&unrelated_file).unwrap(), b"keep");
+        assert!(unrelated_dir.is_dir());
+    }
+
+    #[test]
+    fn write_report_exclusive_uses_0600_temp_file_and_publishes_atomically() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = TempDir::new("0600");
+        let dest = dir.0.join("report.json");
+        let mut observed_mode = None;
+        write_report_exclusive_with(&dest, "{\"ok\":true}", |file, bytes, path| {
+            let meta = file.metadata().expect("temp file metadata");
+            observed_mode = Some(meta.mode() & 0o777);
+            write_all_checked(file, bytes, path)
+        })
+        .expect("atomic publish must succeed");
+
+        assert_eq!(observed_mode, Some(0o600));
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "{\"ok\":true}\n");
+
+        // Existing destination must be preserved on subsequent call.
+        let err = write_report_exclusive(&dest, "{\"new\":true}")
+            .expect_err("existing destination must not be overwritten");
+        assert!(matches!(err, ReportError::AlreadyExists(_)));
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "{\"ok\":true}\n");
+    }
+
+    #[test]
+    fn staging_dir_verification_rejects_mismatched_owner_uid() {
+        let dir = TempDir::new("uid");
+        let parent_fd = dir.fd();
+        let (_name, dir_fd, _id) =
+            create_isolated_temp_dir(&parent_fd, &dir.0.join("out.json"), |_| {
+                "uid_check".to_string()
+            })
+            .expect("create staging dir");
+
+        let dir_stat = fstat(&dir_fd).expect("fstat staging dir");
+        let euid = current_effective_uid();
+        assert_eq!(dir_stat.st_uid, euid);
+
+        let err = verify_staging_dir_stat(&dir_stat, dir_stat.st_dev, euid.wrapping_add(1), &dir.0)
+            .expect_err("mismatched owner UID must be rejected");
+        assert!(matches!(err, ReportError::Io { .. }));
+    }
+}

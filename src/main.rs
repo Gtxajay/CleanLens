@@ -1,34 +1,158 @@
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use cleanlens::report::{
+    SavedReport, compare_reports, ensure_output_outside_scan_root, format_report_diff,
+    read_report_file, write_report_exclusive,
+};
 use cleanlens::scanner::{format_scan_report, scan_dir};
 
 fn print_usage() {
-    eprintln!("Usage: cleanlens scan <path>");
+    eprintln!(
+        "Usage:\n  \
+         cleanlens scan <path> [--json | --json-out <file>]\n  \
+         cleanlens compare <old.json> <new.json>"
+    );
 }
 
-fn main() -> ExitCode {
-    let args: Vec<OsString> = std::env::args_os().collect();
-    if args.len() != 3 || args[1] != "scan" {
+enum ScanOutputMode {
+    Human,
+    JsonStdout,
+    JsonFile(PathBuf),
+}
+
+fn run_scan(args: &[OsString]) -> ExitCode {
+    if args.is_empty() {
         print_usage();
         return ExitCode::from(1);
     }
 
-    let root = Path::new(&args[2]);
-    match scan_dir(root) {
-        Ok(report) => {
-            let incomplete = report.is_incomplete();
-            print!("{}", format_scan_report(root, &report));
-            if incomplete {
-                ExitCode::from(2)
-            } else {
-                ExitCode::SUCCESS
-            }
+    let root = Path::new(&args[0]);
+    let rest = &args[1..];
+    let mode = match rest {
+        [] => ScanOutputMode::Human,
+        [flag] if flag == "--json" => ScanOutputMode::JsonStdout,
+        [flag, out] if flag == "--json-out" => ScanOutputMode::JsonFile(PathBuf::from(out)),
+        _ => {
+            print_usage();
+            return ExitCode::from(1);
         }
+    };
+
+    if let ScanOutputMode::JsonFile(ref out_path) = mode
+        && let Err(err) = ensure_output_outside_scan_root(root, out_path)
+    {
+        eprintln!("Report export failed: {err}");
+        return ExitCode::from(1);
+    }
+
+    let report = match scan_dir(root) {
+        Ok(report) => report,
         Err(err) => {
             eprintln!("Scan failed: {err:?}");
-            ExitCode::from(1)
+            return ExitCode::from(1);
         }
+    };
+
+    let incomplete = report.is_incomplete();
+
+    match mode {
+        ScanOutputMode::Human => {
+            print!("{}", format_scan_report(root, &report));
+        }
+        ScanOutputMode::JsonStdout => {
+            let json = match SavedReport::from_scan_report(root, &report)
+                .and_then(|saved| saved.to_json_pretty())
+            {
+                Ok(json) => json,
+                Err(err) => {
+                    eprintln!("Report serialization failed: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            println!("{json}");
+            if incomplete {
+                eprintln!("WARNING: INCOMPLETE SCAN");
+            }
+        }
+        ScanOutputMode::JsonFile(out_path) => {
+            let json = match SavedReport::from_scan_report(root, &report)
+                .and_then(|saved| saved.to_json_pretty())
+            {
+                Ok(json) => json,
+                Err(err) => {
+                    eprintln!("Report serialization failed: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            if let Err(err) = write_report_exclusive(&out_path, &json) {
+                eprintln!("Report export failed: {err}");
+                return ExitCode::from(1);
+            }
+            if incomplete {
+                eprintln!("WARNING: INCOMPLETE SCAN");
+            }
+        }
+    }
+
+    if incomplete {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn run_compare(args: &[OsString]) -> ExitCode {
+    if args.len() != 2 {
+        print_usage();
+        return ExitCode::from(1);
+    }
+
+    let old_path = Path::new(&args[0]);
+    let new_path = Path::new(&args[1]);
+
+    let baseline = match read_report_file(old_path) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("Failed to read baseline report: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let current = match read_report_file(new_path) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("Failed to read current report: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let diff = match compare_reports(&baseline, &current) {
+        Ok(diff) => diff,
+        Err(err) => {
+            eprintln!("Report comparison failed: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    print!("{}", format_report_diff(&diff));
+    ExitCode::SUCCESS
+}
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    if args.len() < 2 {
+        print_usage();
+        return ExitCode::from(1);
+    }
+
+    if args[1] == "scan" {
+        run_scan(&args[2..])
+    } else if args[1] == "compare" {
+        run_compare(&args[2..])
+    } else {
+        print_usage();
+        ExitCode::from(1)
     }
 }

@@ -163,7 +163,8 @@ fn cli_scan_subcommand_prints_report_and_rejects_bad_args() {
         .expect("run cleanlens with no args");
     assert_eq!(bad.status.code(), Some(1));
     assert!(bad.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("Usage: cleanlens scan <path>"));
+    let bad_stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(bad_stderr.contains("Usage:") && bad_stderr.contains("cleanlens scan <path>"));
 }
 
 #[test]

@@ -1,12 +1,29 @@
 # CleanLens
 
-Read-only Linux filesystem scanner (`cleanlens scan <path>`).
+Read-only Linux filesystem scanner (`cleanlens scan <path>`) with versioned JSON report export and comparison.
+
+## CLI Commands & Examples
+
+```bash
+cleanlens scan <path>
+cleanlens scan <path> --json
+cleanlens scan <path> --json-out <file>
+cleanlens compare <old.json> <new.json>
+```
 
 ## CLI Exit Codes
 
-* `0`: Complete scan.
-* `1`: Fatal error or invalid CLI arguments.
-* `2`: Incomplete scan (child traversal errors or skipped mount points; `WARNING: INCOMPLETE SCAN` is printed with details).
+* `0`: Complete scan (or successful `compare`).
+* `1`: Fatal error, invalid/conflicting CLI arguments, or report export/parse failure.
+* `2`: Incomplete scan (child traversal errors or skipped mount points; `WARNING: INCOMPLETE SCAN` is printed).
+
+## JSON Report Export & Comparison
+
+* **Schema (`schema_version: 1`)**: `SavedReport` records `schema_version`, `root`, `incomplete`, `file_count`, `total_bytes`, `allocated_bytes`, `deduplicated_hard_links`, `largest_files`, `files`, `skipped_symlinks`, `skipped_mount_points`, and `errors`.
+* **Stdout export (`--json`)**: Emits pure JSON to stdout (`WARNING: INCOMPLETE SCAN` goes to stderr if incomplete).
+* **File export (`--json-out <file>`)**: Writes JSON to a unique temporary file in the destination parent directory (`O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`), calls `flush()` and `sync_all()`, and publishes atomically via `renameat2(..., RENAME_NOREPLACE)`. Never overwrites existing files, never follows destination symlinks, never leaves a truncated destination file on write failure, never creates missing parent directories, and refuses destinations inside the scanned root. *(Note: `ensure_output_outside_scan_root` runs before scanning/opening, so a concurrent rename of the output parent directory between that check and `openat` is a known TOCTOU limitation.)*
+* **Non-UTF-8 path limitation**: JSON strings require valid UTF-8. Non-UTF-8 paths are explicitly rejected during JSON serialization rather than collapsed via lossy conversion.
+* **Comparison (`compare <old.json> <new.json>`)**: Opens both inputs with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`, verifies regular files, enforces a **64 MiB** maximum input size before parsing, validates `schema_version == 1`, and computes signed deltas and sorted `added_files` / `removed_files` without rescanning the filesystem. If either report is incomplete, prints `WARNING: COMPARISON INVOLVES INCOMPLETE SCAN(S)`.
 
 ## Requirements
 
