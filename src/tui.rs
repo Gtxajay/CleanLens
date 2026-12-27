@@ -23,6 +23,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 
 use crate::explain::{EvidenceLevel, explain_folder};
+use crate::file_types::{FileTypeError, FileTypeSummary, compute_file_type_distribution};
 use crate::report::{
     FolderChangeKind, FolderDiff, ReportDiff, compare_reports, escape_for_terminal,
     read_report_file,
@@ -153,6 +154,8 @@ pub enum ResultsView {
     Browse,
     /// Global largest-folders list ranked across all `FolderSummary` entries.
     LargestFolders,
+    /// Filename-derived file-type distribution across deduplicated report files.
+    FileTypes,
 }
 
 fn build_largest_folder_indices(report: &ScanReport) -> Vec<usize> {
@@ -437,6 +440,10 @@ pub struct TuiApp {
     pub largest_folder_indices: Vec<usize>,
     /// Selected index inside `largest_folder_indices`.
     pub largest_selected: usize,
+    /// Cached file-type distribution computed once from the active `ScanReport`.
+    pub file_types: Result<Vec<FileTypeSummary>, FileTypeError>,
+    /// Selected index inside `file_types` when `Ok`.
+    pub file_types_selected: usize,
     /// Latest throttled live progress snapshot while scanning (or on completion).
     pub live_progress: Option<ScanProgress>,
     /// Partial progress snapshot retained when a scan is cancelled or fails.
@@ -465,6 +472,8 @@ impl TuiApp {
             results_view: ResultsView::Browse,
             largest_folder_indices: Vec::new(),
             largest_selected: 0,
+            file_types: Ok(Vec::new()),
+            file_types_selected: 0,
             live_progress: None,
             partial_progress: None,
             compare: CompareState::default(),
@@ -476,6 +485,7 @@ impl TuiApp {
         let mut browse = BrowseState::default();
         browse.rebuild(&report);
         let largest_folder_indices = build_largest_folder_indices(&report);
+        let file_types = compute_file_type_distribution(&report);
         let state = if report.is_incomplete() {
             TuiScanState::Incomplete(report)
         } else {
@@ -488,6 +498,8 @@ impl TuiApp {
             results_view: ResultsView::Browse,
             largest_folder_indices,
             largest_selected: 0,
+            file_types,
+            file_types_selected: 0,
             live_progress: None,
             partial_progress: None,
             compare: CompareState::default(),
@@ -503,6 +515,8 @@ impl TuiApp {
             results_view: ResultsView::Browse,
             largest_folder_indices: Vec::new(),
             largest_selected: 0,
+            file_types: Ok(Vec::new()),
+            file_types_selected: 0,
             live_progress: None,
             partial_progress: None,
             compare: CompareState::default(),
@@ -518,6 +532,8 @@ impl TuiApp {
             results_view: ResultsView::Browse,
             largest_folder_indices: Vec::new(),
             largest_selected: 0,
+            file_types: Ok(Vec::new()),
+            file_types_selected: 0,
             live_progress: None,
             partial_progress: None,
             compare: CompareState::default(),
@@ -533,6 +549,8 @@ impl TuiApp {
             results_view: ResultsView::Browse,
             largest_folder_indices: Vec::new(),
             largest_selected: 0,
+            file_types: Ok(Vec::new()),
+            file_types_selected: 0,
             live_progress: None,
             partial_progress: None,
             compare: CompareState::default(),
@@ -687,6 +705,8 @@ impl TuiApp {
         self.results_view = ResultsView::Browse;
         self.largest_folder_indices.clear();
         self.largest_selected = 0;
+        self.file_types = Ok(Vec::new());
+        self.file_types_selected = 0;
         self.live_progress = None;
         self.partial_progress = None;
         self.compare = CompareState::default();
@@ -697,14 +717,15 @@ impl TuiApp {
         };
     }
 
-    /// Toggle between `Browse` and `LargestFolders` views on the Results screen.
+    /// Cycle between `Browse`, `LargestFolders`, and `FileTypes` views on the Results screen.
     pub fn toggle_results_view(&mut self) {
         if self.report().is_none() {
             return;
         }
         self.results_view = match self.results_view {
             ResultsView::Browse => ResultsView::LargestFolders,
-            ResultsView::LargestFolders => ResultsView::Browse,
+            ResultsView::LargestFolders => ResultsView::FileTypes,
+            ResultsView::FileTypes => ResultsView::Browse,
         };
     }
 
@@ -712,6 +733,7 @@ impl TuiApp {
     pub fn selected_folder(&self) -> Option<&FolderSummary> {
         let report = self.report()?;
         match self.results_view {
+            ResultsView::FileTypes => None,
             ResultsView::LargestFolders => self
                 .largest_folder_indices
                 .get(self.largest_selected)
@@ -939,6 +961,8 @@ impl TuiApp {
                 self.browse.rebuild(&report);
                 self.largest_folder_indices = build_largest_folder_indices(&report);
                 self.largest_selected = 0;
+                self.file_types = compute_file_type_distribution(&report);
+                self.file_types_selected = 0;
                 self.results_view = ResultsView::Browse;
                 self.state = if report.is_incomplete() {
                     TuiScanState::Incomplete(report)
@@ -1110,6 +1134,26 @@ impl TuiApp {
                     };
                     self.browse.rebuild(report_ref);
                 }
+                _ => {}
+            }
+            return;
+        }
+
+        if self.results_view == ResultsView::FileTypes {
+            let len = self.file_types.as_ref().map_or(0, Vec::len);
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if self.file_types_selected > 0 {
+                        self.file_types_selected -= 1;
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if self.file_types_selected + 1 < len {
+                        self.file_types_selected += 1;
+                    }
+                }
+                KeyCode::Char('f') | KeyCode::Tab => self.toggle_results_view(),
+                KeyCode::Char('d') => self.return_to_dashboard(),
                 _ => {}
             }
             return;
@@ -1515,6 +1559,93 @@ fn render_compare_details(diff: &ReportDiff) -> Vec<Line<'static>> {
             format!("  ... (+{} more removed)", diff.removed_files.len() - 2),
             Style::default().fg(Color::DarkGray),
         )));
+    }
+    lines
+}
+
+fn render_file_types_lines(
+    file_types: &Result<Vec<FileTypeSummary>, FileTypeError>,
+    incomplete: bool,
+    selected: usize,
+    viewport_rows: usize,
+) -> Vec<Line<'static>> {
+    let header_line = if incomplete {
+        Line::from(Span::styled(
+            "PARTIAL DISTRIBUTION (incomplete scan) — hard links attributed to first path.",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ))
+    } else {
+        Line::from(Span::styled(
+            "Filename-only (no content reads) — hard links attributed to first path.",
+            Style::default().fg(Color::Cyan),
+        ))
+    };
+    let mut lines = vec![header_line];
+    let list = match file_types {
+        Err(err) => {
+            lines.push(Line::from(vec![
+                Span::styled("Unavailable: ", Style::default().fg(Color::Red)),
+                Span::raw(escape_for_terminal(&err.to_string())),
+            ]));
+            return lines;
+        }
+        Ok(list) => list,
+    };
+    if list.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (no files in distribution)",
+            Style::default().fg(Color::DarkGray),
+        )));
+        return lines;
+    }
+
+    let max_rows = viewport_rows.saturating_sub(1).max(1);
+    let total = list.len();
+    let clamped = selected.min(total - 1);
+    let scroll_start = if clamped >= max_rows {
+        (clamped + 1).saturating_sub(max_rows)
+    } else {
+        0
+    };
+    let scroll_end = (scroll_start + max_rows).min(total);
+    let selected_row_style = Style::default()
+        .bg(Color::DarkGray)
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD);
+
+    for (offset, item) in list[scroll_start..scroll_end].iter().enumerate() {
+        let idx = scroll_start + offset;
+        let is_selected = idx == clamped;
+        let marker = if is_selected { ">" } else { " " };
+        let label = escape_for_terminal(&item.label);
+        let mut spans = vec![
+            Span::styled(
+                format!("{marker} {label}"),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(" | files: {} | ", item.file_count)),
+            Span::styled(
+                format!("alloc: {} B", item.allocated_bytes),
+                Style::default().fg(Color::Green),
+            ),
+            Span::raw(" | "),
+            Span::styled(
+                format!("log: {} B", item.logical_bytes),
+                Style::default().fg(Color::Cyan),
+            ),
+        ];
+        if is_selected {
+            for span in &mut spans {
+                span.style = span.style.patch(selected_row_style);
+            }
+            lines.push(Line::from(spans).style(selected_row_style));
+        } else {
+            lines.push(Line::from(spans));
+        }
     }
     lines
 }
@@ -2222,6 +2353,21 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
                         viewport_rows,
                     ),
                 ),
+                ResultsView::FileTypes => (
+                    format!(
+                        " File Types ({}) — filename-based ",
+                        app.file_types.as_ref().map_or(0, Vec::len)
+                    ),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                    render_file_types_lines(
+                        &app.file_types,
+                        false,
+                        app.file_types_selected,
+                        viewport_rows,
+                    ),
+                ),
             };
             let (footer, footer_style) = if app.browse.search_active {
                 (
@@ -2230,7 +2376,7 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
                 )
             } else {
                 (
-                    "↑/↓ move | Enter open | f largest | / search | s/1-4 sort | d dash | q quit",
+                    "↑/↓ move | Enter open | f/Tab view | / search | s/1-4 sort | d dash | q quit",
                     Style::default().fg(Color::DarkGray),
                 )
             };
@@ -2279,6 +2425,21 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
                         viewport_rows,
                     ),
                 ),
+                ResultsView::FileTypes => (
+                    format!(
+                        " File Types ({}) — PARTIAL ",
+                        app.file_types.as_ref().map_or(0, Vec::len)
+                    ),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                    render_file_types_lines(
+                        &app.file_types,
+                        true,
+                        app.file_types_selected,
+                        viewport_rows,
+                    ),
+                ),
             };
             let (footer, footer_style) = if app.browse.search_active {
                 (
@@ -2287,7 +2448,7 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
                 )
             } else {
                 (
-                    "↑/↓ move | Enter open | f largest | / search | s/1-4 sort | d dash | q quit",
+                    "↑/↓ move | Enter open | f/Tab view | / search | s/1-4 sort | d dash | q quit",
                     Style::default().fg(Color::DarkGray),
                 )
             };

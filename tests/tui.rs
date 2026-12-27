@@ -1297,6 +1297,8 @@ fn m10_5a_narrow_terminals_render_new_states_without_panic() {
             results_view: cleanlens::tui::ResultsView::Browse,
             largest_folder_indices: Vec::new(),
             largest_selected: 0,
+            file_types: Ok(Vec::new()),
+            file_types_selected: 0,
             live_progress: None,
             partial_progress: None,
             compare: Default::default(),
@@ -2250,4 +2252,166 @@ fn m10_6_ctrl_c_exits_from_compare_input_while_editing() {
     let result =
         run_tui_interactive_with_backend(None, &mut terminal, |_timeout| Ok(events.next()));
     assert_eq!(result.expect("ctrl-c exits cleanly"), ExitCode::SUCCESS);
+}
+
+#[test]
+fn m11_2_file_types_view_cycling_sorting_navigation_and_caveats() {
+    use cleanlens::tui::ResultsView;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let report = ScanReport {
+        file_count: 3,
+        total_bytes: 1_200,
+        allocated_bytes: 20_480,
+        deduplicated_hard_links: 1,
+        largest_files: vec![],
+        files: vec![
+            PathBuf::from("a.tar.gz"),
+            PathBuf::from("b.rs"),
+            PathBuf::from("c.rs"),
+        ],
+        file_sizes: vec![
+            FileSizes {
+                logical_bytes: 500,
+                allocated_bytes: 12_288,
+            },
+            FileSizes {
+                logical_bytes: 300,
+                allocated_bytes: 4_096,
+            },
+            FileSizes {
+                logical_bytes: 400,
+                allocated_bytes: 4_096,
+            },
+        ],
+        folders: vec![],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+
+    let mut app = TuiApp::new(Path::new("/tmp/m11"), report);
+    assert_eq!(app.results_view, ResultsView::Browse);
+
+    // Cycle Browse -> LargestFolders -> FileTypes -> Browse with 'f' and Tab.
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert_eq!(app.results_view, ResultsView::LargestFolders);
+    app.handle_browse_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.results_view, ResultsView::FileTypes);
+    assert!(app.selected_folder().is_none());
+
+    let mut terminal = Terminal::new(TestBackend::new(110, 30)).expect("terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw file types");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("File Types (2)"));
+    assert!(text.contains("hard links attributed to first path"));
+    assert!(text.contains(".tar.gz | files: 1 | alloc: 12288 B | log: 500 B"));
+    assert!(text.contains(".rs | files: 2 | alloc: 8192 B | log: 700 B"));
+    // .tar.gz (12288) appears before .rs (8192)
+    assert!(text.find(".tar.gz").unwrap() < text.find(".rs").unwrap());
+
+    // Bounded Up/Down and j/k navigation.
+    app.handle_browse_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.file_types_selected, 0);
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    assert_eq!(app.file_types_selected, 1);
+    app.handle_browse_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.file_types_selected, 1);
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+    assert_eq!(app.file_types_selected, 0);
+
+    // Cycle back to Browse.
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert_eq!(app.results_view, ResultsView::Browse);
+}
+
+#[test]
+fn m11_2_file_types_empty_error_incomplete_and_narrow_render() {
+    use cleanlens::tui::ResultsView;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    // Empty complete report.
+    let empty = ScanReport {
+        file_count: 0,
+        total_bytes: 0,
+        allocated_bytes: 0,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![],
+        file_sizes: vec![],
+        folders: vec![],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+    let mut app = TuiApp::new(Path::new("/tmp/empty"), empty);
+    app.results_view = ResultsView::FileTypes;
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw empty file types");
+    assert!(buffer_text(&terminal).contains("(no files in distribution)"));
+
+    // Aggregation error (mismatched lengths) renders explicit unavailable message.
+    let bad = ScanReport {
+        file_count: 1,
+        total_bytes: 10,
+        allocated_bytes: 4096,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![PathBuf::from("a.rs")],
+        file_sizes: vec![],
+        folders: vec![],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+    let mut bad_app = TuiApp::new(Path::new("/tmp/bad"), bad);
+    assert!(bad_app.file_types.is_err());
+    bad_app.results_view = ResultsView::FileTypes;
+    terminal
+        .draw(|frame| render_tui(frame, &bad_app))
+        .expect("draw error file types");
+    assert!(buffer_text(&terminal).contains("Unavailable:"));
+
+    // Incomplete scan shows PARTIAL DISTRIBUTION banner and narrow/short terminals render safely.
+    let inc = ScanReport {
+        file_count: 1,
+        total_bytes: 10,
+        allocated_bytes: 4096,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![PathBuf::from("a.rs")],
+        file_sizes: vec![FileSizes {
+            logical_bytes: 10,
+            allocated_bytes: 4096,
+        }],
+        folders: vec![],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![ScanEntryError {
+            path: PathBuf::from("x"),
+            message: "denied".to_string(),
+        }],
+    };
+    let mut inc_app = TuiApp::new(Path::new("/tmp/inc"), inc);
+    inc_app.results_view = ResultsView::FileTypes;
+    terminal
+        .draw(|frame| render_tui(frame, &inc_app))
+        .expect("draw incomplete file types");
+    assert!(buffer_text(&terminal).contains("PARTIAL DISTRIBUTION"));
+
+    for (w, h) in [(30, 10), (15, 5)] {
+        let mut narrow = Terminal::new(TestBackend::new(w, h)).expect("narrow terminal");
+        narrow
+            .draw(|frame| render_tui(frame, &inc_app))
+            .expect("draw narrow file types");
+    }
+
+    // Pressing 'd' returns to Dashboard and clears file_types state.
+    inc_app.handle_browse_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(inc_app.file_types.as_ref().unwrap().is_empty());
+    assert_eq!(inc_app.file_types_selected, 0);
 }

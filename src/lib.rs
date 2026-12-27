@@ -1,4 +1,5 @@
 pub mod explain;
+pub mod file_types;
 pub mod report;
 pub mod scanner;
 pub mod tui;
