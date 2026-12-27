@@ -1,8 +1,14 @@
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+
+use rustix::fs::{
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, ResolveFlags, fstat, openat, openat2, statat,
+};
+use rustix::io::Errno;
 
 /// Size summary for a single counted regular file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,10 +76,159 @@ impl ScanReport {
 pub enum ScanError {
     /// The provided scan root itself is a symbolic link.
     RootIsSymlink(PathBuf),
+    /// Required `openat2` kernel support is unavailable (`ENOSYS`) or blocked (`EPERM`).
+    UnsupportedKernelOrBlocked { path: PathBuf, message: String },
     /// An I/O error occurred while accessing the scan root or an entry.
     Io { path: PathBuf, message: String },
     /// A counter overflowed `u64::MAX` while accumulating scan totals.
     Overflow(&'static str),
+}
+
+/// Maximum number of simultaneously retained open directory file descriptors
+/// (`root_fd`, active ancestor directory FDs on the DFS stack, a child directory
+/// FD being opened, and any active listing `Dir` FD).
+///
+/// Peak calculation:
+/// - `stack` holds `stack_len` retained directory FDs (1 for `root_fd` + 1 per
+///   active ancestor).
+/// - Descending into a child directory opens `child_fd` (`stack_len + 1`) and
+///   temporarily opens `list_fd` inside `list_dir_children` (`stack_len + 2`),
+///   dropping `list_fd` before pushing `child_fd` onto `stack`.
+/// - Enforcing `stack_len + 2 <= MAX_OPEN_DIR_FDS` caps simultaneously retained
+///   directory FDs at `64` (`stack_len <= 63` at rest, `64` at peak).
+/// - Note for M5.3: a temporary `O_PATH` entry metadata FD will be closed
+///   before opening a child directory, adding at most 1 non-retained metadata FD
+///   when inspecting a single entry (`<= 64` directory FDs + `<= 1` temporary
+///   metadata FD = `<= 65` total).
+pub const MAX_OPEN_DIR_FDS: usize = 64;
+
+const DIR_OPEN_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+const ENTRY_META_OPEN_FLAGS: OFlags = OFlags::PATH.union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+
+const TRAVERSAL_RESOLVE_FLAGS: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_MAGICLINKS)
+    .union(ResolveFlags::NO_XDEV);
+
+/// Open `root` as a retained directory FD without following a final-component symlink.
+///
+/// Ancestor symlinks in `root` are allowed according to normal path resolution.
+/// When `openat` returns `ENOTDIR`, a secondary `statat(..., AT_SYMLINK_NOFOLLOW)`
+/// lookup distinguishes a final-component symlink (`RootIsSymlink`) from other
+/// non-directory paths (`Io`). That error-classification lookup has a brief
+/// pathname race if `root` changes concurrently, but root acquisition itself
+/// remains strictly fail-closed: `openat` already rejected `root` and no FD is
+/// opened or returned on that path.
+fn open_root_fd(root: &Path) -> Result<(OwnedFd, u64), ScanError> {
+    let root_fd = openat(CWD, root, DIR_OPEN_FLAGS, Mode::empty()).map_err(|err| {
+        if err == Errno::LOOP {
+            return ScanError::RootIsSymlink(root.to_path_buf());
+        }
+        if err == Errno::NOTDIR
+            && let Ok(st) = statat(CWD, root, AtFlags::SYMLINK_NOFOLLOW)
+            && FileType::from_raw_mode(st.st_mode) == FileType::Symlink
+        {
+            return ScanError::RootIsSymlink(root.to_path_buf());
+        }
+        ScanError::Io {
+            path: root.to_path_buf(),
+            message: err.to_string(),
+        }
+    })?;
+
+    let root_stat = fstat(&root_fd).map_err(|err| ScanError::Io {
+        path: root.to_path_buf(),
+        message: err.to_string(),
+    })?;
+
+    Ok((root_fd, root_stat.st_dev))
+}
+
+fn probe_openat2_with<F>(root: &Path, root_fd: &OwnedFd, probe: F) -> Result<(), ScanError>
+where
+    F: FnOnce(&OwnedFd) -> rustix::io::Result<OwnedFd>,
+{
+    match probe(root_fd) {
+        Ok(_probe_fd) => Ok(()),
+        Err(err) if err == Errno::NOSYS || err == Errno::PERM => {
+            Err(ScanError::UnsupportedKernelOrBlocked {
+                path: root.to_path_buf(),
+                message: format!("required openat2 capability unavailable or blocked: {err}"),
+            })
+        }
+        Err(err) => Err(ScanError::Io {
+            path: root.to_path_buf(),
+            message: err.to_string(),
+        }),
+    }
+}
+
+fn probe_openat2_capability(root: &Path, root_fd: &OwnedFd) -> Result<(), ScanError> {
+    probe_openat2_with(root, root_fd, |fd| {
+        openat2(
+            fd.as_fd(),
+            ".",
+            DIR_OPEN_FLAGS,
+            Mode::empty(),
+            TRAVERSAL_RESOLVE_FLAGS,
+        )
+    })
+}
+
+fn is_single_component_name(name: &std::ffi::OsStr) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty() && !bytes.contains(&b'/') && bytes != b"." && bytes != b".."
+}
+
+/// Maximum number of retries after an initial `EAGAIN` (1 initial attempt + 3 retries = 4 calls total).
+pub const MAX_EAGAIN_RETRIES: usize = 3;
+
+fn retry_on_eagain<T, F>(mut op: F) -> Result<T, Errno>
+where
+    F: FnMut() -> Result<T, Errno>,
+{
+    let mut attempts = 0usize;
+    loop {
+        attempts += 1;
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(Errno::AGAIN) if attempts <= MAX_EAGAIN_RETRIES => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn list_dir_children(dir_fd: &OwnedFd) -> Result<Vec<OsString>, Errno> {
+    let list_fd = retry_on_eagain(|| {
+        openat2(
+            dir_fd.as_fd(),
+            ".",
+            DIR_OPEN_FLAGS,
+            Mode::empty(),
+            TRAVERSAL_RESOLVE_FLAGS,
+        )
+    })?;
+    let mut dir = Dir::new(list_fd)?;
+    let mut children = Vec::new();
+    for entry_res in &mut dir {
+        let entry = entry_res?;
+        let name = OsString::from(std::ffi::OsStr::from_bytes(entry.file_name().to_bytes()));
+        if name == "." || name == ".." {
+            continue;
+        }
+        children.push(name);
+    }
+    Ok(children)
+}
+
+struct DirFrame {
+    dir_fd: OwnedFd,
+    rel_dir: PathBuf,
+    children: Vec<OsString>,
 }
 
 fn is_same_device(root_dev: u64, entry_dev: u64) -> bool {
@@ -94,92 +249,399 @@ struct RegularFileCandidate {
     allocated_bytes: u64,
 }
 
-/// Scan `root` without following symbolic links.
-pub fn scan_dir(root: &Path) -> Result<ScanReport, ScanError> {
-    let root_meta = fs::symlink_metadata(root).map_err(|err| ScanError::Io {
-        path: root.to_path_buf(),
-        message: err.to_string(),
-    })?;
+/// Scan `root` using descriptor-relative `openat2` traversal without following symbolic links.
+///
+/// M5.3 status: directory traversal is anchored to the retained `root_fd` using
+/// `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS |
+/// RESOLVE_NO_XDEV`), single-component child names, `st_dev` verification, and
+/// a `MAX_OPEN_DIR_FDS = 64` retained directory FD limit. Child-entry metadata
+/// inspection uses `openat2` with `O_PATH | O_NOFOLLOW | O_CLOEXEC` + `fstat()`
+/// (closing each temporary metadata FD before opening any child directory),
+/// never opening FIFOs, sockets, or devices for ordinary reading.
+///
+/// Residual limitations:
+/// - `RESOLVE_BENEATH` constrains lookups relative to an open directory FD, but
+///   if an already-opened directory is moved outside `root` concurrently, it can
+///   still be read through its open FD.
+#[cfg(test)]
+struct TestHooks<'a> {
+    on_before_stat: &'a mut dyn FnMut(&Path),
+    on_before_dir_open: &'a mut dyn FnMut(&Path),
+    inject_openat2_err: &'a mut dyn FnMut(&Path, &str) -> Option<Errno>,
+    live_dir_fds: usize,
+    peak_dir_fds: usize,
+}
 
-    if root_meta.file_type().is_symlink() {
-        return Err(ScanError::RootIsSymlink(root.to_path_buf()));
+#[cfg(test)]
+impl<'a> TestHooks<'a> {
+    fn record_dir_open(&mut self) {
+        self.live_dir_fds += 1;
+        if self.live_dir_fds > self.peak_dir_fds {
+            self.peak_dir_fds = self.live_dir_fds;
+        }
     }
 
-    let root_dev = root_meta.dev();
+    fn record_dir_close(&mut self) {
+        self.live_dir_fds = self.live_dir_fds.saturating_sub(1);
+    }
+}
+
+pub fn scan_dir(root: &Path) -> Result<ScanReport, ScanError> {
+    #[cfg(test)]
+    {
+        let mut hooks = TestHooks {
+            on_before_stat: &mut |_| {},
+            on_before_dir_open: &mut |_| {},
+            inject_openat2_err: &mut |_, _| None,
+            live_dir_fds: 0,
+            peak_dir_fds: 0,
+        };
+        scan_dir_core(root, Some(&mut hooks))
+    }
+    #[cfg(not(test))]
+    {
+        scan_dir_impl(root)
+    }
+}
+
+#[cfg(test)]
+fn scan_dir_with_hooks<F1, F2>(
+    root: &Path,
+    mut on_before_stat: F1,
+    mut on_before_dir_open: F2,
+) -> Result<ScanReport, ScanError>
+where
+    F1: FnMut(&Path),
+    F2: FnMut(&Path),
+{
+    let mut hooks = TestHooks {
+        on_before_stat: &mut on_before_stat,
+        on_before_dir_open: &mut on_before_dir_open,
+        inject_openat2_err: &mut |_, _| None,
+        live_dir_fds: 0,
+        peak_dir_fds: 0,
+    };
+    scan_dir_core(root, Some(&mut hooks))
+}
+
+#[cfg(not(test))]
+fn scan_dir_impl(root: &Path) -> Result<ScanReport, ScanError> {
+    scan_dir_core(root)
+}
+
+fn scan_dir_core(
+    root: &Path,
+    #[cfg(test)] mut hooks: Option<&mut TestHooks<'_>>,
+) -> Result<ScanReport, ScanError> {
+    let (root_fd, root_dev) = open_root_fd(root)?;
+    #[cfg(test)]
+    if let Some(h) = hooks.as_deref_mut() {
+        h.record_dir_open();
+    }
+
+    if let Err(err) = probe_openat2_capability(root, &root_fd) {
+        drop(root_fd);
+        #[cfg(test)]
+        if let Some(h) = hooks.as_deref_mut() {
+            h.record_dir_close();
+        }
+        return Err(err);
+    }
+
+    let root_children = match list_dir_children(&root_fd) {
+        Ok(c) => c,
+        Err(Errno::NOSYS) => {
+            drop(root_fd);
+            #[cfg(test)]
+            if let Some(h) = hooks.as_deref_mut() {
+                h.record_dir_close();
+            }
+            return Err(ScanError::UnsupportedKernelOrBlocked {
+                path: root.to_path_buf(),
+                message: "required openat2 capability unavailable (ENOSYS)".to_string(),
+            });
+        }
+        Err(err) => {
+            drop(root_fd);
+            #[cfg(test)]
+            if let Some(h) = hooks.as_deref_mut() {
+                h.record_dir_close();
+            }
+            return Err(ScanError::Io {
+                path: root.to_path_buf(),
+                message: std::io::Error::from(err).to_string(),
+            });
+        }
+    };
+
     let mut candidates: Vec<RegularFileCandidate> = Vec::new();
     let mut skipped_symlinks: Vec<PathBuf> = Vec::new();
     let mut skipped_mount_points: Vec<PathBuf> = Vec::new();
     let mut errors: Vec<ScanEntryError> = Vec::new();
 
-    let mut stack: Vec<(PathBuf, PathBuf)> = vec![(root.to_path_buf(), PathBuf::new())];
+    let mut stack: Vec<DirFrame> = vec![DirFrame {
+        dir_fd: root_fd,
+        rel_dir: PathBuf::new(),
+        children: root_children,
+    }];
 
-    while let Some((abs_dir, rel_dir)) = stack.pop() {
-        let entries = match fs::read_dir(&abs_dir) {
-            Ok(entries) => entries,
-            Err(err) => {
-                if rel_dir.as_os_str().is_empty() {
-                    return Err(ScanError::Io {
-                        path: abs_dir,
-                        message: err.to_string(),
-                    });
+    while !stack.is_empty() {
+        let stack_len = stack.len();
+        let top = stack.last_mut().expect("stack is non-empty");
+        let Some(child_name) = top.children.pop() else {
+            stack.pop();
+            #[cfg(test)]
+            if let Some(h) = hooks.as_deref_mut() {
+                h.record_dir_close();
+            }
+            continue;
+        };
+
+        let rel_path = top.rel_dir.join(&child_name);
+        if !is_single_component_name(&child_name) {
+            errors.push(ScanEntryError {
+                path: rel_path,
+                message: "invalid non-single-component directory entry name".to_string(),
+            });
+            continue;
+        }
+
+        #[cfg(test)]
+        if let Some(h) = hooks.as_deref_mut() {
+            (h.on_before_stat)(&rel_path);
+        }
+
+        let entry_fd = match retry_on_eagain(|| {
+            #[cfg(test)]
+            if let Some(h) = hooks.as_deref_mut()
+                && let Some(injected) = (h.inject_openat2_err)(&rel_path, "entry_meta")
+            {
+                return Err(injected);
+            }
+            openat2(
+                top.dir_fd.as_fd(),
+                &child_name,
+                ENTRY_META_OPEN_FLAGS,
+                Mode::empty(),
+                TRAVERSAL_RESOLVE_FLAGS,
+            )
+        }) {
+            Ok(fd) => fd,
+            Err(Errno::NOSYS) => {
+                #[cfg(test)]
+                if let Some(h) = hooks.as_deref_mut() {
+                    while !stack.is_empty() {
+                        stack.pop();
+                        h.record_dir_close();
+                    }
                 }
+                return Err(ScanError::UnsupportedKernelOrBlocked {
+                    path: rel_path,
+                    message: "required openat2 capability unavailable (ENOSYS)".to_string(),
+                });
+            }
+            Err(Errno::LOOP) => {
+                skipped_symlinks.push(rel_path);
+                continue;
+            }
+            Err(Errno::XDEV) => {
                 errors.push(ScanEntryError {
-                    path: rel_dir,
-                    message: err.to_string(),
+                    path: rel_path,
+                    message: "mount or resolution-boundary violation (EXDEV)".to_string(),
+                });
+                continue;
+            }
+            Err(err) => {
+                errors.push(ScanEntryError {
+                    path: rel_path,
+                    message: std::io::Error::from(err).to_string(),
                 });
                 continue;
             }
         };
 
-        for entry_res in entries {
-            let entry = match entry_res {
-                Ok(entry) => entry,
-                Err(err) => {
+        let st = match fstat(&entry_fd) {
+            Ok(st) => st,
+            Err(err) => {
+                errors.push(ScanEntryError {
+                    path: rel_path,
+                    message: std::io::Error::from(err).to_string(),
+                });
+                continue;
+            }
+        };
+
+        // Save (st_dev, st_ino) before closing the temporary O_PATH metadata FD so
+        // directory opening can verify the same inode is opened.
+        let expected_identity = (st.st_dev, st.st_ino);
+
+        // Close the temporary O_PATH metadata FD before opening any child directory
+        // so total FDs stay within <= 64 retained directory FDs + <= 1 temporary metadata FD.
+        drop(entry_fd);
+
+        if !is_same_device(root_dev, st.st_dev) {
+            skipped_mount_points.push(rel_path);
+            continue;
+        }
+
+        let file_type = FileType::from_raw_mode(st.st_mode);
+        if file_type == FileType::Symlink {
+            skipped_symlinks.push(rel_path);
+        } else if file_type == FileType::RegularFile {
+            let logical_bytes = u64::try_from(st.st_size).map_err(|_| ScanError::Io {
+                path: rel_path.clone(),
+                message: "negative file size".to_string(),
+            })?;
+            let blocks = u64::try_from(st.st_blocks).map_err(|_| ScanError::Io {
+                path: rel_path.clone(),
+                message: "negative block count".to_string(),
+            })?;
+            let allocated_bytes = blocks
+                .checked_mul(512)
+                .ok_or(ScanError::Overflow("allocated_bytes"))?;
+            candidates.push(RegularFileCandidate {
+                rel_path,
+                dev: st.st_dev,
+                ino: st.st_ino,
+                logical_bytes,
+                allocated_bytes,
+            });
+        } else if file_type == FileType::Directory {
+            // Opening `child_fd` plus its temporary `list_fd` requires 2 additional
+            // directory FDs alongside the `stack.len()` FDs already retained.
+            if stack_len + 2 > MAX_OPEN_DIR_FDS {
+                errors.push(ScanEntryError {
+                    path: rel_path,
+                    message: format!(
+                        "directory depth exceeds retained FD limit ({MAX_OPEN_DIR_FDS})"
+                    ),
+                });
+                continue;
+            }
+
+            #[cfg(test)]
+            if let Some(h) = hooks.as_deref_mut() {
+                (h.on_before_dir_open)(&rel_path);
+            }
+
+            let child_fd = match retry_on_eagain(|| {
+                #[cfg(test)]
+                if let Some(h) = hooks.as_deref_mut()
+                    && let Some(injected) = (h.inject_openat2_err)(&rel_path, "dir_open")
+                {
+                    return Err(injected);
+                }
+                openat2(
+                    top.dir_fd.as_fd(),
+                    &child_name,
+                    DIR_OPEN_FLAGS,
+                    Mode::empty(),
+                    TRAVERSAL_RESOLVE_FLAGS,
+                )
+            }) {
+                Ok(fd) => fd,
+                Err(Errno::NOSYS) => {
+                    #[cfg(test)]
+                    if let Some(h) = hooks.as_deref_mut() {
+                        while !stack.is_empty() {
+                            stack.pop();
+                            h.record_dir_close();
+                        }
+                    }
+                    return Err(ScanError::UnsupportedKernelOrBlocked {
+                        path: rel_path,
+                        message: "required openat2 capability unavailable (ENOSYS)".to_string(),
+                    });
+                }
+                Err(Errno::LOOP) => {
+                    skipped_symlinks.push(rel_path);
+                    continue;
+                }
+                Err(Errno::XDEV) => {
                     errors.push(ScanEntryError {
-                        path: rel_dir.clone(),
-                        message: err.to_string(),
+                        path: rel_path,
+                        message: "mount or resolution-boundary violation (EXDEV)".to_string(),
                     });
                     continue;
                 }
-            };
-
-            let entry_path = entry.path();
-            let rel_path = rel_dir.join(entry.file_name());
-
-            let meta = match fs::symlink_metadata(&entry_path) {
-                Ok(meta) => meta,
+                Err(Errno::NOTDIR) => {
+                    errors.push(ScanEntryError {
+                        path: rel_path,
+                        message: std::io::Error::from(Errno::NOTDIR).to_string(),
+                    });
+                    continue;
+                }
                 Err(err) => {
                     errors.push(ScanEntryError {
                         path: rel_path,
-                        message: err.to_string(),
+                        message: std::io::Error::from(err).to_string(),
                     });
                     continue;
                 }
             };
 
-            if !is_same_device(root_dev, meta.dev()) {
+            let child_stat = match fstat(&child_fd) {
+                Ok(st) => st,
+                Err(err) => {
+                    errors.push(ScanEntryError {
+                        path: rel_path,
+                        message: std::io::Error::from(err).to_string(),
+                    });
+                    continue;
+                }
+            };
+
+            if (child_stat.st_dev, child_stat.st_ino) != expected_identity {
+                drop(child_fd);
+                errors.push(ScanEntryError {
+                    path: rel_path,
+                    message: "directory identity changed between inspection and open".to_string(),
+                });
+                continue;
+            }
+
+            if !is_same_device(root_dev, child_stat.st_dev) {
+                drop(child_fd);
                 skipped_mount_points.push(rel_path);
                 continue;
             }
 
-            let file_type = meta.file_type();
-            if file_type.is_symlink() {
-                skipped_symlinks.push(rel_path);
-            } else if file_type.is_file() {
-                let allocated_bytes = meta
-                    .blocks()
-                    .checked_mul(512)
-                    .ok_or(ScanError::Overflow("allocated_bytes"))?;
-                candidates.push(RegularFileCandidate {
-                    rel_path,
-                    dev: meta.dev(),
-                    ino: meta.ino(),
-                    logical_bytes: meta.size(),
-                    allocated_bytes,
-                });
-            } else if file_type.is_dir() {
-                stack.push((entry_path, rel_path));
+            let child_children = match list_dir_children(&child_fd) {
+                Ok(children) => children,
+                Err(Errno::NOSYS) => {
+                    drop(child_fd);
+                    #[cfg(test)]
+                    if let Some(h) = hooks.as_deref_mut() {
+                        while !stack.is_empty() {
+                            stack.pop();
+                            h.record_dir_close();
+                        }
+                    }
+                    return Err(ScanError::UnsupportedKernelOrBlocked {
+                        path: rel_path,
+                        message: "required openat2 capability unavailable (ENOSYS)".to_string(),
+                    });
+                }
+                Err(err) => {
+                    drop(child_fd);
+                    errors.push(ScanEntryError {
+                        path: rel_path,
+                        message: std::io::Error::from(err).to_string(),
+                    });
+                    continue;
+                }
+            };
+
+            #[cfg(test)]
+            if let Some(h) = hooks.as_deref_mut() {
+                h.record_dir_open();
             }
+
+            stack.push(DirFrame {
+                dir_fd: child_fd,
+                rel_dir: rel_path,
+                children: child_children,
+            });
         }
     }
 
@@ -197,8 +659,11 @@ pub fn scan_dir(root: &Path) -> Result<ScanReport, ScanError> {
         if seen_inodes.insert((candidate.dev, candidate.ino)) {
             file_count = checked_add_u64(file_count, 1, "file_count")?;
             total_bytes = checked_add_u64(total_bytes, candidate.logical_bytes, "total_bytes")?;
-            allocated_bytes =
-                checked_add_u64(allocated_bytes, candidate.allocated_bytes, "allocated_bytes")?;
+            allocated_bytes = checked_add_u64(
+                allocated_bytes,
+                candidate.allocated_bytes,
+                "allocated_bytes",
+            )?;
             files.push(candidate.rel_path.clone());
             largest_files.push(FileSizeEntry {
                 path: candidate.rel_path,
@@ -246,11 +711,7 @@ pub fn format_scan_report(root: &Path, report: &ScanReport) -> String {
         "Deduplicated hard links: {}",
         report.deduplicated_hard_links
     );
-    let _ = writeln!(
-        out,
-        "Estimated logical size: {} bytes",
-        report.total_bytes
-    );
+    let _ = writeln!(out, "Estimated logical size: {} bytes", report.total_bytes);
     let _ = writeln!(
         out,
         "Estimated allocated size: {} bytes",
@@ -338,5 +799,429 @@ mod tests {
             checked_add_u64(u64::MAX - 4, 5, "total_bytes"),
             Err(ScanError::Overflow("total_bytes"))
         );
+    }
+
+    #[test]
+    fn m5_1_open_root_fd_accepts_dir_and_rejects_final_symlink() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m5_1_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+
+        let real_dir = base.join("real_dir");
+        fs::create_dir(&real_dir).expect("create real_dir");
+        let link_dir = base.join("link_dir");
+        symlink(&real_dir, &link_dir).expect("create symlink to dir");
+
+        let open_ok = open_root_fd(&real_dir);
+        assert!(open_ok.is_ok(), "real directory root must open");
+        if let Ok((fd, _dev)) = open_ok {
+            assert!(
+                probe_openat2_capability(&real_dir, &fd).is_ok(),
+                "openat2 probe should succeed on supported Linux kernel"
+            );
+        }
+
+        let open_link = open_root_fd(&link_dir);
+        assert_eq!(open_link.err(), Some(ScanError::RootIsSymlink(link_dir)));
+    }
+
+    #[test]
+    fn m5_1_openat2_probe_fails_closed_on_enosys_and_eperm() {
+        let base = std::env::temp_dir();
+        let (fd, _) = open_root_fd(&base).expect("open temp dir");
+
+        let enosys = probe_openat2_with(&base, &fd, |_| Err(Errno::NOSYS));
+        assert!(matches!(
+            enosys,
+            Err(ScanError::UnsupportedKernelOrBlocked { .. })
+        ));
+
+        let eperm = probe_openat2_with(&base, &fd, |_| Err(Errno::PERM));
+        assert!(matches!(
+            eperm,
+            Err(ScanError::UnsupportedKernelOrBlocked { .. })
+        ));
+    }
+
+    #[test]
+    fn m5_1_openat2_probe_does_not_misclassify_eacces() {
+        let base = std::env::temp_dir();
+        let (fd, _) = open_root_fd(&base).expect("open temp dir");
+
+        let eacces = probe_openat2_with(&base, &fd, |_| Err(Errno::ACCESS));
+        assert!(matches!(eacces, Err(ScanError::Io { .. })));
+    }
+
+    #[test]
+    fn m5_2_deterministic_dir_to_symlink_replacement_does_not_escape() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m5_2_race_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+
+        let inside = base.join("inside");
+        let outside = base.join("outside");
+        let victim = inside.join("victim");
+        fs::create_dir(&inside).expect("create inside");
+        fs::create_dir(&outside).expect("create outside");
+        fs::create_dir(&victim).expect("create victim");
+        fs::write(outside.join("secret.txt"), b"OUTSIDE_SECRET").expect("write outside");
+        fs::write(inside.join("ok.txt"), b"ok").expect("write inside ok");
+
+        let mut swapped = false;
+        let report = scan_dir_with_hooks(
+            &inside,
+            |_| {},
+            |rel| {
+                if !swapped && rel == Path::new("victim") {
+                    fs::remove_dir(&victim).expect("remove victim dir");
+                    symlink(&outside, &victim).expect("replace victim with symlink to outside");
+                    swapped = true;
+                }
+            },
+        )
+        .expect("scan should complete without following replaced symlink");
+
+        assert!(
+            swapped,
+            "race hook between statat and openat2 must have triggered"
+        );
+        assert!(report.is_incomplete());
+        assert_eq!(report.file_count, 1);
+        assert_eq!(report.total_bytes, 2);
+        assert_eq!(report.files, vec![PathBuf::from("ok.txt")]);
+        assert!(
+            report.skipped_symlinks.contains(&PathBuf::from("victim"))
+                || report.errors.iter().any(|e| e.path == Path::new("victim")),
+            "replaced symlink must be rejected (skipped_symlinks={:?}, errors={:?})",
+            report.skipped_symlinks,
+            report.errors
+        );
+    }
+
+    #[test]
+    fn m5_2_enforces_max_open_dir_fds_without_fallback() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m5_2_depth_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+
+        // `root_fd` occupies stack[0] (stack_len = 1).
+        // Descending through `d0`..=`d61` reaches stack_len = 63 (63 + 1 list_fd = 64 <= MAX_OPEN_DIR_FDS).
+        // Attempting to descend into `d62` would require 63 + 2 = 65 > MAX_OPEN_DIR_FDS and must stop.
+        let mut cur = base.clone();
+        let mut expected_ok_rel = PathBuf::new();
+        for i in 0..(MAX_OPEN_DIR_FDS - 1) {
+            let name = format!("d{i}");
+            cur = cur.join(&name);
+            fs::create_dir(&cur).expect("create nested dir");
+            if i < MAX_OPEN_DIR_FDS - 2 {
+                expected_ok_rel.push(&name);
+            }
+            if i == MAX_OPEN_DIR_FDS - 3 {
+                fs::write(cur.join("ok.txt"), b"ok").expect("write ok file at max allowed depth");
+                expected_ok_rel.push("ok.txt");
+            }
+        }
+        fs::write(cur.join("too_deep.txt"), b"deep").expect("write deep file");
+
+        let report = scan_dir(&base).expect("scan should report depth limit as incomplete");
+
+        assert!(report.is_incomplete());
+        assert_eq!(report.file_count, 1);
+        assert_eq!(report.files, vec![expected_ok_rel]);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.message.contains("retained FD limit")),
+            "expected retained FD limit error, got: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn m5_3_fifo_inspection_does_not_block() {
+        use rustix::fs::mknodat;
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m5_3_fifo_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+
+        fs::write(base.join("ok.txt"), b"hello").expect("write ok.txt");
+        let fifo_path = base.join("pipe.fifo");
+        mknodat(CWD, &fifo_path, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0)
+            .expect("create FIFO special file");
+
+        let report = scan_dir(&base).expect("scan with FIFO must not block or fail");
+
+        assert_eq!(report.file_count, 1);
+        assert_eq!(report.total_bytes, 5);
+        assert_eq!(report.files, vec![PathBuf::from("ok.txt")]);
+        assert!(report.skipped_symlinks.is_empty());
+        assert!(report.skipped_mount_points.is_empty());
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn m5_3_deterministic_dir_to_dir_replacement_is_rejected() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m5_3_dirswap_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+
+        let inside = base.join("inside");
+        let outside = base.join("outside");
+        let victim = inside.join("victim");
+        let replacement = outside.join("replacement");
+        fs::create_dir(&inside).expect("create inside");
+        fs::create_dir(&outside).expect("create outside");
+        fs::create_dir(&victim).expect("create victim");
+        fs::create_dir(&replacement).expect("create replacement");
+        fs::write(inside.join("ok.txt"), b"ok").expect("write ok.txt");
+        fs::write(replacement.join("secret.txt"), b"SWAPPED_DIR").expect("write secret.txt");
+
+        let mut swapped = false;
+        let report = scan_dir_with_hooks(
+            &inside,
+            |_| {},
+            |rel| {
+                if !swapped && rel == Path::new("victim") {
+                    fs::remove_dir(&victim).expect("remove original victim");
+                    fs::rename(&replacement, &victim)
+                        .expect("rename replacement directory onto victim");
+                    swapped = true;
+                }
+            },
+        )
+        .expect("scan should detect identity change without traversing replacement");
+
+        assert!(swapped, "dir-swap race hook must have triggered");
+        assert!(report.is_incomplete());
+        assert_eq!(report.file_count, 1);
+        assert_eq!(report.files, vec![PathBuf::from("ok.txt")]);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.path == Path::new("victim") && e.message.contains("identity changed")),
+            "expected identity-changed error for victim, got: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn m5_4_retry_on_eagain_succeeds_on_fourth_call_and_fails_after_four() {
+        let mut calls_ok = 0usize;
+        let ok_res = retry_on_eagain(|| {
+            calls_ok += 1;
+            if calls_ok < 4 {
+                Err(Errno::AGAIN)
+            } else {
+                Ok(42u32)
+            }
+        });
+        assert_eq!(ok_res, Ok(42));
+        assert_eq!(calls_ok, 4);
+
+        let mut calls_fail = 0usize;
+        let fail_res: Result<u32, Errno> = retry_on_eagain(|| {
+            calls_fail += 1;
+            Err(Errno::AGAIN)
+        });
+        assert_eq!(fail_res, Err(Errno::AGAIN));
+        assert_eq!(calls_fail, 4);
+    }
+
+    #[test]
+    fn m5_4_child_enosys_is_fatal_and_releases_fds() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m5_4_enosys_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+        fs::write(base.join("a.txt"), b"hi").expect("write a.txt");
+
+        let mut hooks = TestHooks {
+            on_before_stat: &mut |_| {},
+            on_before_dir_open: &mut |_| {},
+            inject_openat2_err: &mut |_, stage| {
+                if stage == "entry_meta" {
+                    Some(Errno::NOSYS)
+                } else {
+                    None
+                }
+            },
+            live_dir_fds: 0,
+            peak_dir_fds: 0,
+        };
+        let res = scan_dir_core(&base, Some(&mut hooks));
+        assert!(matches!(
+            res,
+            Err(ScanError::UnsupportedKernelOrBlocked { .. })
+        ));
+        assert_eq!(hooks.live_dir_fds, 0, "all dir FDs must be released on Err");
+    }
+
+    #[test]
+    fn m5_4_child_eperm_and_emfile_mark_scan_incomplete_and_release_fds() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m5_4_errs_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+        fs::write(base.join("ok.txt"), b"ok").expect("write ok.txt");
+        fs::write(base.join("perm.txt"), b"no").expect("write perm.txt");
+        fs::create_dir(base.join("mfile_dir")).expect("create mfile_dir");
+
+        let mut hooks = TestHooks {
+            on_before_stat: &mut |_| {},
+            on_before_dir_open: &mut |_| {},
+            inject_openat2_err: &mut |rel, stage| {
+                if rel == Path::new("perm.txt") && stage == "entry_meta" {
+                    Some(Errno::PERM)
+                } else if rel == Path::new("mfile_dir") && stage == "dir_open" {
+                    Some(Errno::MFILE)
+                } else {
+                    None
+                }
+            },
+            live_dir_fds: 0,
+            peak_dir_fds: 0,
+        };
+        let report = scan_dir_core(&base, Some(&mut hooks)).expect("child EPERM/EMFILE non-fatal");
+        assert!(report.is_incomplete());
+        assert_eq!(report.file_count, 1);
+        assert_eq!(report.files, vec![PathBuf::from("ok.txt")]);
+        assert_eq!(report.errors.len(), 2);
+        assert_eq!(hooks.live_dir_fds, 0, "all dir FDs must be released on Ok");
+        assert!(hooks.peak_dir_fds <= MAX_OPEN_DIR_FDS);
+    }
+
+    #[test]
+    fn m5_4_disappearing_entry_is_recorded_as_non_fatal_error() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m5_4_enoent_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+        fs::write(base.join("ok.txt"), b"ok").expect("write ok.txt");
+        let vanishing = base.join("vanishing.txt");
+        fs::write(&vanishing, b"bye").expect("write vanishing.txt");
+
+        let mut removed = false;
+        let report = scan_dir_with_hooks(
+            &base,
+            |rel| {
+                if !removed && rel == Path::new("vanishing.txt") {
+                    fs::remove_file(&vanishing).expect("remove vanishing.txt");
+                    removed = true;
+                }
+            },
+            |_| {},
+        )
+        .expect("disappearing entry should be non-fatal");
+
+        assert!(removed);
+        assert!(report.is_incomplete());
+        assert_eq!(report.file_count, 1);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].path, PathBuf::from("vanishing.txt"));
     }
 }

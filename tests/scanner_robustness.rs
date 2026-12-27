@@ -183,8 +183,7 @@ fn scan_continues_past_unreadable_subfolder_and_records_error() {
     fs::write(locked_dir.join("hidden.txt"), [b'h'; 13]).expect("write hidden file");
 
     temp.track_protected_dir(locked_dir.clone());
-    fs::set_permissions(&locked_dir, Permissions::from_mode(0o000))
-        .expect("chmod 000 locked_dir");
+    fs::set_permissions(&locked_dir, Permissions::from_mode(0o000)).expect("chmod 000 locked_dir");
 
     let report = scan_dir(&root).expect("scan should continue past unreadable subfolder");
 

@@ -18,8 +18,13 @@ fn main() -> ExitCode {
     let root = Path::new(&args[2]);
     match scan_dir(root) {
         Ok(report) => {
+            let incomplete = report.is_incomplete();
             print!("{}", format_scan_report(root, &report));
-            ExitCode::SUCCESS
+            if incomplete {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Err(err) => {
             eprintln!("Scan failed: {err:?}");

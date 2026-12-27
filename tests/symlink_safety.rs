@@ -61,8 +61,7 @@ fn scan_skips_symlinks_without_following_or_escaping() {
     .expect("create symlink to outside file");
     symlink(Path::new("does_not_exist"), inside.join("broken_link"))
         .expect("create broken symlink");
-    symlink(Path::new("../inside"), inside.join("loop_link"))
-        .expect("create looping symlink");
+    symlink(Path::new("../inside"), inside.join("loop_link")).expect("create looping symlink");
 
     let report = scan_dir(&inside).expect("scan should finish without error on broken/loop links");
 

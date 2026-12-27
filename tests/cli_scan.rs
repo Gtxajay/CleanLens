@@ -141,7 +141,12 @@ fn cli_scan_subcommand_prints_report_and_rejects_bad_args() {
         .arg(temp.path())
         .output()
         .expect("run cleanlens scan");
-    assert!(ok.status.success(), "expected exit 0, stderr: {:?}", String::from_utf8_lossy(&ok.stderr));
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "expected exit 0, stderr: {:?}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
     let stdout = String::from_utf8_lossy(&ok.stdout);
     assert!(stdout.contains("Files (unique inodes): 1"));
     assert!(stdout.contains("Estimated logical size: 9 bytes"));
@@ -151,5 +156,47 @@ fn cli_scan_subcommand_prints_report_and_rejects_bad_args() {
     let bad = Command::new(bin)
         .output()
         .expect("run cleanlens with no args");
-    assert!(!bad.status.success());
+    assert_eq!(bad.status.code(), Some(1));
+}
+
+#[test]
+fn cli_scan_exits_one_on_fatal_error_and_two_on_incomplete_scan() {
+    use cleanlens::scanner::MAX_OPEN_DIR_FDS;
+
+    let bin = env!("CARGO_BIN_EXE_cleanlens");
+
+    // Fatal error: missing root -> exit code 1.
+    let missing_temp = TempRootGuard::new();
+    let missing_root = missing_temp.path().join("does_not_exist");
+    let fatal = Command::new(bin)
+        .arg("scan")
+        .arg(&missing_root)
+        .output()
+        .expect("run cleanlens scan on missing root");
+    assert_eq!(fatal.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&fatal.stderr).is_empty());
+
+    // Incomplete scan: depth exceeding MAX_OPEN_DIR_FDS -> exit code 2.
+    let deep_temp = TempRootGuard::new();
+    let mut cur = deep_temp.path().to_path_buf();
+    for i in 0..(MAX_OPEN_DIR_FDS - 1) {
+        cur = cur.join(format!("d{i}"));
+        fs::create_dir(&cur).expect("create nested dir");
+    }
+    fs::write(cur.join("too_deep.txt"), b"deep").expect("write deep file");
+
+    let incomplete = Command::new(bin)
+        .arg("scan")
+        .arg(deep_temp.path())
+        .output()
+        .expect("run cleanlens scan on over-deep tree");
+    assert_eq!(
+        incomplete.status.code(),
+        Some(2),
+        "expected exit 2 for incomplete scan, stderr: {:?}",
+        String::from_utf8_lossy(&incomplete.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&incomplete.stdout);
+    assert!(stdout.contains("WARNING: INCOMPLETE SCAN"));
+    assert!(stdout.contains("retained FD limit"));
 }
