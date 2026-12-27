@@ -144,7 +144,11 @@ fn run_compare(args: &[OsString]) -> ExitCode {
     };
 
     print!("{}", format_report_diff(&diff));
-    ExitCode::SUCCESS
+    if diff.baseline_incomplete || diff.current_incomplete {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 fn run_trends(args: &[OsString]) -> ExitCode {

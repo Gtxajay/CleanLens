@@ -290,7 +290,7 @@ fn cli_compare_reports_deltas_warnings_and_rejects_bad_inputs() {
         .arg(&new_file)
         .output()
         .expect("run compare");
-    assert_eq!(cmp_out.status.code(), Some(0));
+    assert_eq!(cmp_out.status.code(), Some(2));
     let stdout = String::from_utf8_lossy(&cmp_out.stdout);
     assert!(stdout.contains("Baseline files: 2"));
     assert!(stdout.contains("Current files: 3"));
@@ -544,4 +544,87 @@ fn cli_compare_v2_reports_folder_changes_and_abs_sort() {
     assert!(stdout.contains("Folder changes:"));
     assert!(stdout.contains("[Changed] big_drop:"));
     assert!(stdout.contains("[Added] new_dir:"));
+}
+
+#[test]
+fn cli_compare_exit_codes_for_complete_and_incomplete_reports() {
+    let temp = TempRootGuard::new();
+    let complete_a = temp.path().join("complete_a.json");
+    let complete_b = temp.path().join("complete_b.json");
+    let incomplete = temp.path().join("incomplete.json");
+
+    let make_saved = |is_incomplete: bool| {
+        let errors = if is_incomplete {
+            vec![ScanEntryError {
+                path: PathBuf::from("locked"),
+                message: "Permission denied".to_string(),
+            }]
+        } else {
+            vec![]
+        };
+        SavedReport::from_scan_report(
+            Path::new("/tmp/cmp_exit"),
+            &ScanReport {
+                file_count: 1,
+                total_bytes: 10,
+                allocated_bytes: 4096,
+                deduplicated_hard_links: 0,
+                largest_files: vec![],
+                files: vec![PathBuf::from("a.txt")],
+                file_sizes: vec![FileSizes {
+                    logical_bytes: 10,
+                    allocated_bytes: 4096,
+                }],
+                folders: vec![],
+                skipped_symlinks: vec![],
+                skipped_mount_points: vec![],
+                errors,
+            },
+        )
+        .unwrap()
+    };
+
+    let json_complete = make_saved(false).to_json_pretty().unwrap();
+    let json_incomplete = make_saved(true).to_json_pretty().unwrap();
+    write_report_exclusive(&complete_a, &json_complete).unwrap();
+    write_report_exclusive(&complete_b, &json_complete).unwrap();
+    write_report_exclusive(&incomplete, &json_incomplete).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_cleanlens");
+
+    // Complete vs complete -> exit 0, no warning.
+    let ok = Command::new(bin)
+        .args(["compare"])
+        .arg(&complete_a)
+        .arg(&complete_b)
+        .output()
+        .expect("compare complete");
+    assert_eq!(ok.status.code(), Some(0));
+    let ok_stdout = String::from_utf8_lossy(&ok.stdout);
+    assert!(ok_stdout.contains("Baseline files: 1"));
+    assert!(!ok_stdout.contains("WARNING: COMPARISON INVOLVES INCOMPLETE SCAN(S)"));
+
+    // Incomplete baseline -> exit 2, full output preserved.
+    let inc_base = Command::new(bin)
+        .args(["compare"])
+        .arg(&incomplete)
+        .arg(&complete_b)
+        .output()
+        .expect("compare incomplete baseline");
+    assert_eq!(inc_base.status.code(), Some(2));
+    let inc_base_stdout = String::from_utf8_lossy(&inc_base.stdout);
+    assert!(inc_base_stdout.contains("Baseline files: 1"));
+    assert!(inc_base_stdout.contains("WARNING: COMPARISON INVOLVES INCOMPLETE SCAN(S)"));
+
+    // Incomplete current -> exit 2, full output preserved.
+    let inc_cur = Command::new(bin)
+        .args(["compare"])
+        .arg(&complete_a)
+        .arg(&incomplete)
+        .output()
+        .expect("compare incomplete current");
+    assert_eq!(inc_cur.status.code(), Some(2));
+    let inc_cur_stdout = String::from_utf8_lossy(&inc_cur.stdout);
+    assert!(inc_cur_stdout.contains("Current files: 1"));
+    assert!(inc_cur_stdout.contains("WARNING: COMPARISON INVOLVES INCOMPLETE SCAN(S)"));
 }
