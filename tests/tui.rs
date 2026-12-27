@@ -1097,3 +1097,445 @@ fn tui_handles_narrow_terminals_without_panic() {
             .expect("draw narrow terminal");
     }
 }
+
+#[test]
+fn m10_5a_dashboard_initial_state_and_prefill_no_auto_scan() {
+    use cleanlens::tui::{TuiScanState, run_tui_interactive_with_backend};
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use std::process::ExitCode;
+
+    let empty_app = TuiApp::dashboard(None);
+    assert!(matches!(empty_app.state, TuiScanState::Dashboard { .. }));
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &empty_app))
+        .expect("draw dashboard");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Status: DASHBOARD"));
+    assert!(text.contains("No scan has started."));
+    assert!(text.contains("Read-only scan"));
+
+    // Prefilled path stays on Dashboard until Enter is pressed.
+    let prefilled = TuiApp::dashboard(Some(Path::new("/tmp/prefill")));
+    assert!(matches!(
+        &prefilled.state,
+        TuiScanState::Dashboard { input, editing_path: false, .. } if input == "/tmp/prefill"
+    ));
+
+    // Pressing q immediately exits 0 without ever starting a scan.
+    let res = run_tui_interactive_with_backend(
+        Some(Path::new("/tmp/nonexistent_should_not_scan")),
+        &mut terminal,
+        |_| {
+            Ok(Some(Event::Key(KeyEvent::new(
+                KeyCode::Char('q'),
+                KeyModifiers::NONE,
+            ))))
+        },
+    );
+    assert_eq!(res.expect("quit from dashboard"), ExitCode::SUCCESS);
+    assert!(buffer_text(&terminal).contains("Status: DASHBOARD"));
+}
+
+#[test]
+fn m10_5a_missing_path_and_symlink_root_rejected_and_confirm_revalidates() {
+    use cleanlens::tui::TuiScanState;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct LocalGuard(PathBuf);
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("cl_m10_5a_{pid}_{seq}"));
+    fs::create_dir(&base).expect("create temp base");
+    let _guard = LocalGuard(base.clone());
+
+    let missing = base.join("does_not_exist");
+    let mut app = TuiApp::dashboard(Some(&missing));
+    assert!(!app.validate_and_confirm());
+    assert!(matches!(
+        app.state,
+        TuiScanState::Dashboard {
+            validation_error: Some(_),
+            ..
+        }
+    ));
+
+    let real_dir = base.join("real");
+    fs::create_dir(&real_dir).expect("create real dir");
+    let sym_root = base.join("sym_root");
+    symlink(&real_dir, &sym_root).expect("create symlink root");
+    let mut app = TuiApp::dashboard(Some(&sym_root));
+    assert!(!app.validate_and_confirm());
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw symlink error");
+    assert!(buffer_text(&terminal).contains("RootIsSymlink"));
+
+    // Valid directory moves to Confirm screen showing safety wording.
+    let target = base.join("target");
+    fs::create_dir(&target).expect("create target");
+    let mut app = TuiApp::dashboard(Some(&target));
+    assert!(app.validate_and_confirm());
+    assert!(matches!(app.state, TuiScanState::Confirm { .. }));
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw confirm");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Status: CONFIRM"));
+    assert!(text.contains("Read-Only Safety Checklist"));
+    assert!(text.contains("Symlinks are not followed"));
+    assert!(text.contains("Not an atomic snapshot"));
+
+    // Replace target with symlink before confirming -> revalidation rejects!
+    fs::remove_dir(&target).expect("remove target dir");
+    symlink(&real_dir, &target).expect("replace target with symlink");
+    let started = app.handle_confirm_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(started.is_none());
+    assert!(matches!(
+        app.state,
+        TuiScanState::Dashboard {
+            validation_error: Some(_),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn m10_5a_live_progress_partial_cancelled_and_fatal_rendering() {
+    use cleanlens::scanner::{ScanError, ScanOutcome, ScanProgress, ScanProgressState};
+    use std::time::Duration;
+
+    let snap = ScanProgress {
+        state: ScanProgressState::Scanning,
+        files_observed: 42,
+        logical_bytes_observed: 1234,
+        allocated_bytes_observed: 8192,
+        skipped_symlinks: 3,
+        skipped_mount_points: 1,
+        errors: 2,
+        elapsed: Duration::from_millis(1250),
+        saturated: true,
+    };
+
+    let mut app = TuiApp::scanning(Path::new("/tmp/live"));
+    app.live_progress = Some(snap);
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw live progress");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Files found so far (pre-dedup): 42"));
+    assert!(text.contains("Logical bytes found so far (est.): 1234 B"));
+    assert!(text.contains("Allocated bytes found so far (est.): 8192 B"));
+    assert!(text.contains("Skipped symlinks: 3 | Skipped mounts: 1 | Errors: 2"));
+    assert!(text.contains("no percentage or ETA"));
+    assert!(text.contains("repeated hard links"));
+    assert!(text.contains("saturated at u64::MAX"));
+    assert!(!text.contains('%'));
+
+    // Cancelled partial snapshot.
+    let partial = ScanProgress {
+        state: ScanProgressState::Cancelled,
+        ..snap
+    };
+    app.apply_scan_outcome(ScanOutcome::Cancelled { partial });
+    assert!(app.report().is_none());
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw cancelled partial");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Status: CANCELLED / PARTIAL"));
+    assert!(text.contains("Files found so far (pre-dedup): 42"));
+
+    // Fatal error with partial progress.
+    let failed_partial = ScanProgress {
+        state: ScanProgressState::Failed,
+        ..snap
+    };
+    let err = app.apply_scan_outcome(ScanOutcome::Failed {
+        error: ScanError::Io {
+            path: PathBuf::from("/tmp/live"),
+            message: "boom".to_string(),
+        },
+        partial: failed_partial,
+    });
+    assert!(err.is_some());
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw fatal partial");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Status: FATAL ERROR"));
+    assert!(text.contains("Files found so far (pre-dedup): 42"));
+}
+
+#[test]
+fn m10_5a_narrow_terminals_render_new_states_without_panic() {
+    use cleanlens::tui::TuiScanState;
+
+    let states = [
+        TuiApp::dashboard(Some(Path::new("/tmp/very/long/path/for/narrow/terminal"))),
+        TuiApp {
+            root: "/tmp/confirm".to_string(),
+            state: TuiScanState::Confirm {
+                root: PathBuf::from("/tmp/confirm"),
+            },
+            browse: Default::default(),
+            results_view: cleanlens::tui::ResultsView::Browse,
+            largest_folder_indices: Vec::new(),
+            largest_selected: 0,
+            live_progress: None,
+            partial_progress: None,
+        },
+        TuiApp::scanning(Path::new("/tmp/scan")),
+        TuiApp::cancelled(Path::new("/tmp/cancel")),
+    ];
+
+    for app in states {
+        for (w, h) in [(30, 10), (15, 5)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("narrow terminal");
+            terminal
+                .draw(|frame| render_tui(frame, &app))
+                .expect("draw narrow state");
+        }
+    }
+}
+
+#[test]
+fn m10_5b_largest_folders_ranking_ties_and_nested_warning() {
+    use cleanlens::tui::ResultsView;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let report = ScanReport {
+        file_count: 4,
+        total_bytes: 900,
+        allocated_bytes: 28672,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![
+            PathBuf::from("big/a.bin"),
+            PathBuf::from("alpha/x.bin"),
+            PathBuf::from("beta/y.bin"),
+        ],
+        file_sizes: vec![
+            FileSizes {
+                logical_bytes: 500,
+                allocated_bytes: 16384,
+            },
+            FileSizes {
+                logical_bytes: 200,
+                allocated_bytes: 4096,
+            },
+            FileSizes {
+                logical_bytes: 200,
+                allocated_bytes: 4096,
+            },
+        ],
+        folders: vec![
+            FolderSummary {
+                path: PathBuf::from("beta"),
+                file_count: 1,
+                logical_bytes: 200,
+                allocated_bytes: 4096,
+                incomplete: false,
+            },
+            FolderSummary {
+                path: PathBuf::from("big"),
+                file_count: 1,
+                logical_bytes: 500,
+                allocated_bytes: 16384,
+                incomplete: false,
+            },
+            FolderSummary {
+                path: PathBuf::new(),
+                file_count: 4,
+                logical_bytes: 900,
+                allocated_bytes: 28672,
+                incomplete: false,
+            },
+            FolderSummary {
+                path: PathBuf::from("alpha"),
+                file_count: 1,
+                logical_bytes: 200,
+                allocated_bytes: 4096,
+                incomplete: false,
+            },
+        ],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+
+    let mut app = TuiApp::new(Path::new("/"), report);
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert_eq!(app.results_view, ResultsView::LargestFolders);
+
+    let ordered: Vec<&Path> = app
+        .largest_folder_indices
+        .iter()
+        .map(|&i| app.report().unwrap().folders[i].path.as_path())
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            Path::new(""),
+            Path::new("big"),
+            Path::new("alpha"),
+            Path::new("beta"),
+        ]
+    );
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw largest folders");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Folder totals are nested; do not add rows together."));
+
+    // Move to "big" and press Enter -> opens "big" in Browse view.
+    app.handle_browse_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_browse_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.results_view, ResultsView::Browse);
+    assert_eq!(app.browse.current_dir, Path::new("big"));
+}
+
+#[test]
+fn m10_5b_explanations_confirmed_likely_unknown_and_incomplete() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let report = ScanReport {
+        file_count: 0,
+        total_bytes: 0,
+        allocated_bytes: 0,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![],
+        file_sizes: vec![],
+        folders: vec![
+            FolderSummary {
+                path: PathBuf::from("etc"),
+                file_count: 0,
+                logical_bytes: 0,
+                allocated_bytes: 0,
+                incomplete: false,
+            },
+            FolderSummary {
+                path: PathBuf::from("home/alice"),
+                file_count: 0,
+                logical_bytes: 0,
+                allocated_bytes: 0,
+                incomplete: false,
+            },
+            FolderSummary {
+                path: PathBuf::from("mystery"),
+                file_count: 0,
+                logical_bytes: 0,
+                allocated_bytes: 0,
+                incomplete: true,
+            },
+        ],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![ScanEntryError {
+            path: PathBuf::from("mystery/err"),
+            message: "denied".to_string(),
+        }],
+    };
+
+    let mut app = TuiApp::new(Path::new("/"), report);
+    app.toggle_results_view();
+    let mut terminal = Terminal::new(TestBackend::new(120, 32)).expect("terminal");
+
+    // etc -> Confirmed
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw etc");
+    let etc_text = buffer_text(&terminal);
+    assert!(etc_text.contains("[Confirmed]"));
+    assert!(!etc_text.to_lowercase().contains("reclaimable"));
+
+    // home/alice -> Likely
+    app.handle_browse_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw home/alice");
+    assert!(buffer_text(&terminal).contains("[Likely]"));
+
+    // mystery (incomplete) -> Unknown + incomplete uncertainty
+    app.handle_browse_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw mystery");
+    let myst_text = buffer_text(&terminal);
+    assert!(myst_text.contains("[Unknown]"));
+    assert!(myst_text.contains("incomplete"));
+}
+
+#[test]
+fn m10_5b_empty_folders_return_to_dashboard_and_narrow_render() {
+    use cleanlens::scanner::{ScanOutcome, ScanProgress, ScanProgressState};
+    use cleanlens::tui::TuiScanState;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::time::Duration;
+
+    let empty = ScanReport {
+        file_count: 0,
+        total_bytes: 0,
+        allocated_bytes: 0,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![],
+        file_sizes: vec![],
+        folders: vec![],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+
+    let mut app = TuiApp::new(Path::new("/tmp/empty"), empty);
+    app.toggle_results_view();
+    for (w, h) in [(100, 30), (30, 10), (15, 5)] {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("terminal");
+        terminal
+            .draw(|frame| render_tui(frame, &app))
+            .expect("draw empty largest folders");
+        if w == 100 {
+            assert!(buffer_text(&terminal).contains("(folder summaries unavailable)"));
+        }
+    }
+
+    // Pressing 'd' returns to Dashboard without auto-scanning.
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(matches!(app.state, TuiScanState::Dashboard { .. }));
+    assert!(app.report().is_none());
+
+    // Cancelled partial outcome never becomes a complete Results report.
+    let partial = ScanProgress {
+        state: ScanProgressState::Cancelled,
+        files_observed: 3,
+        logical_bytes_observed: 30,
+        allocated_bytes_observed: 4096,
+        skipped_symlinks: 0,
+        skipped_mount_points: 0,
+        errors: 0,
+        elapsed: Duration::from_millis(100),
+        saturated: false,
+    };
+    app.apply_scan_outcome(ScanOutcome::Cancelled { partial });
+    assert!(app.report().is_none());
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw cancelled");
+    assert!(buffer_text(&terminal).contains("CANCELLED / PARTIAL"));
+}

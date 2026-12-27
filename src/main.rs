@@ -7,14 +7,14 @@ use cleanlens::report::{
     read_report_file, write_report_exclusive,
 };
 use cleanlens::scanner::{format_scan_report, scan_dir};
-use cleanlens::tui::{TuiRunError, run_tui};
+use cleanlens::tui::{TuiRunError, run_tui_interactive};
 
 fn print_usage() {
     eprintln!(
         "Usage:\n  \
          cleanlens scan <path> [--json | --json-out <file>]\n  \
          cleanlens compare <old.json> <new.json>\n  \
-         cleanlens tui <path>"
+         cleanlens tui [<path>]"
     );
 }
 
@@ -143,13 +143,16 @@ fn run_compare(args: &[OsString]) -> ExitCode {
 }
 
 fn run_tui_cmd(args: &[OsString]) -> ExitCode {
-    if args.len() != 1 {
-        print_usage();
-        return ExitCode::from(1);
-    }
+    let initial_path = match args {
+        [] => None,
+        [path] => Some(Path::new(path)),
+        _ => {
+            print_usage();
+            return ExitCode::from(1);
+        }
+    };
 
-    let root = Path::new(&args[0]);
-    match run_tui(root) {
+    match run_tui_interactive(initial_path) {
         Ok(code) => code,
         Err(TuiRunError::Scan(err)) => {
             eprintln!("Scan failed: {err:?}");

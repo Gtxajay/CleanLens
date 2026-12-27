@@ -9,7 +9,7 @@ cleanlens scan <path>
 cleanlens scan <path> --json
 cleanlens scan <path> --json-out <file>
 cleanlens compare <old.json> <new.json>
-cleanlens tui <path>
+cleanlens tui [<path>]
 ```
 
 ## CLI Exit Codes
@@ -18,11 +18,14 @@ cleanlens tui <path>
 * `1`: Fatal error (including fatal scan error reported by the TUI worker), invalid/conflicting CLI arguments, or report export/parse failure.
 * `2`: Incomplete scan (child traversal errors or skipped mount points; `WARNING: INCOMPLETE SCAN` is printed in CLI modes).
 
-## Interactive TUI (`cleanlens tui <path>`)
+## Interactive TUI (`cleanlens tui [<path>]`)
 
-The TUI runs scanning in a background thread (`std::thread` + `std::sync::mpsc`) so the UI remains responsive and supports cooperative cancellation via `Arc<AtomicBool>`. It consumes only in-memory `ScanReport` data and never re-stats, reopens, rescans, or mutates filesystem paths.
+The TUI opens on a **Dashboard** screen before any scan starts. Passing `<path>` prefills the directory input field, but scanning does **not** begin automatically: press `Enter` to validate the path, review the read-only safety checklist on the confirmation screen, and confirm explicitly (`Enter` or `y`) to revalidate the root and start scanning.
 
-* **States**: `SCANNING`, `COMPLETE`, `INCOMPLETE / PARTIAL`, `CANCELLED`, and `FATAL ERROR`.
+The TUI runs scanning in a background thread (`std::thread` + `std::sync::mpsc` + `scan_dir_with_progress`) so the UI remains responsive and supports cooperative cancellation via `Arc<AtomicBool>`. Live progress counters are delivered via a constant-memory shared snapshot slot (never blocking the scanner or losing the final outcome) and are labelled **"found so far"** — they include repeated hard links before deduplication and may exceed final deduplicated totals. No percentages or ETAs are fabricated.
+
+* **States**: `DASHBOARD`, `CONFIRM`, `SCANNING`, `COMPLETE`, `INCOMPLETE / PARTIAL`, `CANCELLED / PARTIAL`, and `FATAL ERROR`.
+* **Dashboard & Confirmation**: `e` or `/` edits the path (no filesystem access while typing); `Enter` validates the root with `validate_scan_root()` (rejecting final-component symlinks); on the confirmation screen, `Enter`/`y` revalidates the root immediately before starting the worker, and `Esc`/`b`/`n` returns to the Dashboard.
 * **Navigation**: `Up`/`Down` or `j`/`k` move selection; `Enter`/`Right` or `l` open the selected folder; `Backspace`/`Left` or `h` return to the parent folder.
 * **Sorting**: `s` cycles sort modes; `1` allocated bytes (desc), `2` logical bytes (desc), `3` file count (desc), `4` name (asc).
 * **Search / Filtering**: `/` enters search input mode (case-insensitive substring match over direct entries of the current folder; `q` types into the query while searching); `Backspace` deletes; `Enter` keeps the filter active and returns to navigation; `Esc` in search mode exits and clears the filter; `c` clears an active filter in browse mode. Navigating into or out of a folder clears the query.

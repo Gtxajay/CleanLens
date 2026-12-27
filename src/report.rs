@@ -947,6 +947,59 @@ pub fn read_report_file(path: &Path) -> Result<SavedReport, ReportError> {
     SavedReport::from_json_slice(&buf, path)
 }
 
+/// Classification of a folder across baseline and current V2 reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderChangeKind {
+    /// Present in current only and confirmed absent from a complete baseline scan.
+    Added,
+    /// Present in baseline only and confirmed absent from a complete current scan.
+    Removed,
+    /// Present in current only while the baseline scan was incomplete (absence unconfirmed).
+    NotObservedInBaseline,
+    /// Present in baseline only while the current scan was incomplete (absence unconfirmed).
+    NotObservedInCurrent,
+    /// Present in both reports with at least one metric or `incomplete` flag changed.
+    Changed,
+    /// Present in both reports with identical counts, byte estimates, and `incomplete` flag.
+    Unchanged,
+}
+
+/// Per-folder comparison entry between two V2 [`SavedReport`]s.
+///
+/// Delta fields are `None` for [`FolderChangeKind::NotObservedInBaseline`] and
+/// [`FolderChangeKind::NotObservedInCurrent`] so no delta against a fabricated zero
+/// is ever reported for an uncertain missing folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderDiff {
+    pub path: String,
+    pub kind: FolderChangeKind,
+    pub baseline_file_count: Option<u64>,
+    pub current_file_count: Option<u64>,
+    pub file_count_delta: Option<i128>,
+    pub baseline_logical_bytes: Option<u64>,
+    pub current_logical_bytes: Option<u64>,
+    pub logical_bytes_delta: Option<i128>,
+    pub baseline_allocated_bytes: Option<u64>,
+    pub current_allocated_bytes: Option<u64>,
+    pub allocated_bytes_delta: Option<i128>,
+    pub baseline_incomplete: Option<bool>,
+    pub current_incomplete: Option<bool>,
+}
+
+impl FolderDiff {
+    /// Returns `true` when either allocated or logical bytes have a known positive delta.
+    pub fn is_growing(&self) -> bool {
+        self.allocated_bytes_delta.is_some_and(|d| d > 0)
+            || self.logical_bytes_delta.is_some_and(|d| d > 0)
+    }
+
+    /// Returns `true` when either allocated or logical bytes have a known negative delta.
+    pub fn is_shrinking(&self) -> bool {
+        self.allocated_bytes_delta.is_some_and(|d| d < 0)
+            || self.logical_bytes_delta.is_some_and(|d| d < 0)
+    }
+}
+
 /// Structured comparison between a baseline and a current [`SavedReport`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportDiff {
@@ -959,6 +1012,9 @@ pub struct ReportDiff {
     pub removed_files: Vec<String>,
     pub baseline_incomplete: bool,
     pub current_incomplete: bool,
+    /// Per-folder deltas when both reports contain V2 folder summaries.
+    /// `None` when either report is a legacy V1 report (never fabricated).
+    pub folder_diffs: Option<Vec<FolderDiff>>,
 }
 
 fn checked_delta_u64(
@@ -969,6 +1025,184 @@ fn checked_delta_u64(
     i128::from(current)
         .checked_sub(i128::from(baseline))
         .ok_or(ReportError::ArithmeticOverflow(field))
+}
+
+fn compute_folder_diffs(
+    baseline_folders: &[SavedFolderSummary],
+    current_folders: &[SavedFolderSummary],
+    baseline_incomplete: bool,
+    current_incomplete: bool,
+) -> Result<Vec<FolderDiff>, ReportError> {
+    let base_map: BTreeMap<&str, &SavedFolderSummary> = baseline_folders
+        .iter()
+        .map(|f| (f.path.as_str(), f))
+        .collect();
+    let cur_map: BTreeMap<&str, &SavedFolderSummary> = current_folders
+        .iter()
+        .map(|f| (f.path.as_str(), f))
+        .collect();
+
+    let mut all_paths: BTreeSet<&str> = base_map.keys().copied().collect();
+    all_paths.extend(cur_map.keys().copied());
+
+    let mut diffs = Vec::with_capacity(all_paths.len());
+    for path in all_paths {
+        match (base_map.get(path).copied(), cur_map.get(path).copied()) {
+            (None, Some(cur)) if baseline_incomplete => {
+                diffs.push(FolderDiff {
+                    path: path.to_owned(),
+                    kind: FolderChangeKind::NotObservedInBaseline,
+                    baseline_file_count: None,
+                    current_file_count: Some(cur.file_count),
+                    file_count_delta: None,
+                    baseline_logical_bytes: None,
+                    current_logical_bytes: Some(cur.logical_bytes),
+                    logical_bytes_delta: None,
+                    baseline_allocated_bytes: None,
+                    current_allocated_bytes: Some(cur.allocated_bytes),
+                    allocated_bytes_delta: None,
+                    baseline_incomplete: None,
+                    current_incomplete: Some(cur.incomplete),
+                });
+            }
+            (None, Some(cur)) => {
+                diffs.push(FolderDiff {
+                    path: path.to_owned(),
+                    kind: FolderChangeKind::Added,
+                    baseline_file_count: None,
+                    current_file_count: Some(cur.file_count),
+                    file_count_delta: Some(checked_delta_u64(
+                        cur.file_count,
+                        0,
+                        "folder.file_count",
+                    )?),
+                    baseline_logical_bytes: None,
+                    current_logical_bytes: Some(cur.logical_bytes),
+                    logical_bytes_delta: Some(checked_delta_u64(
+                        cur.logical_bytes,
+                        0,
+                        "folder.logical_bytes",
+                    )?),
+                    baseline_allocated_bytes: None,
+                    current_allocated_bytes: Some(cur.allocated_bytes),
+                    allocated_bytes_delta: Some(checked_delta_u64(
+                        cur.allocated_bytes,
+                        0,
+                        "folder.allocated_bytes",
+                    )?),
+                    baseline_incomplete: None,
+                    current_incomplete: Some(cur.incomplete),
+                });
+            }
+            (Some(base), None) if current_incomplete => {
+                diffs.push(FolderDiff {
+                    path: path.to_owned(),
+                    kind: FolderChangeKind::NotObservedInCurrent,
+                    baseline_file_count: Some(base.file_count),
+                    current_file_count: None,
+                    file_count_delta: None,
+                    baseline_logical_bytes: Some(base.logical_bytes),
+                    current_logical_bytes: None,
+                    logical_bytes_delta: None,
+                    baseline_allocated_bytes: Some(base.allocated_bytes),
+                    current_allocated_bytes: None,
+                    allocated_bytes_delta: None,
+                    baseline_incomplete: Some(base.incomplete),
+                    current_incomplete: None,
+                });
+            }
+            (Some(base), None) => {
+                diffs.push(FolderDiff {
+                    path: path.to_owned(),
+                    kind: FolderChangeKind::Removed,
+                    baseline_file_count: Some(base.file_count),
+                    current_file_count: None,
+                    file_count_delta: Some(checked_delta_u64(
+                        0,
+                        base.file_count,
+                        "folder.file_count",
+                    )?),
+                    baseline_logical_bytes: Some(base.logical_bytes),
+                    current_logical_bytes: None,
+                    logical_bytes_delta: Some(checked_delta_u64(
+                        0,
+                        base.logical_bytes,
+                        "folder.logical_bytes",
+                    )?),
+                    baseline_allocated_bytes: Some(base.allocated_bytes),
+                    current_allocated_bytes: None,
+                    allocated_bytes_delta: Some(checked_delta_u64(
+                        0,
+                        base.allocated_bytes,
+                        "folder.allocated_bytes",
+                    )?),
+                    baseline_incomplete: Some(base.incomplete),
+                    current_incomplete: None,
+                });
+            }
+            (Some(base), Some(cur)) => {
+                let kind = if base.file_count == cur.file_count
+                    && base.logical_bytes == cur.logical_bytes
+                    && base.allocated_bytes == cur.allocated_bytes
+                    && base.incomplete == cur.incomplete
+                {
+                    FolderChangeKind::Unchanged
+                } else {
+                    FolderChangeKind::Changed
+                };
+                diffs.push(FolderDiff {
+                    path: path.to_owned(),
+                    kind,
+                    baseline_file_count: Some(base.file_count),
+                    current_file_count: Some(cur.file_count),
+                    file_count_delta: Some(checked_delta_u64(
+                        cur.file_count,
+                        base.file_count,
+                        "folder.file_count",
+                    )?),
+                    baseline_logical_bytes: Some(base.logical_bytes),
+                    current_logical_bytes: Some(cur.logical_bytes),
+                    logical_bytes_delta: Some(checked_delta_u64(
+                        cur.logical_bytes,
+                        base.logical_bytes,
+                        "folder.logical_bytes",
+                    )?),
+                    baseline_allocated_bytes: Some(base.allocated_bytes),
+                    current_allocated_bytes: Some(cur.allocated_bytes),
+                    allocated_bytes_delta: Some(checked_delta_u64(
+                        cur.allocated_bytes,
+                        base.allocated_bytes,
+                        "folder.allocated_bytes",
+                    )?),
+                    baseline_incomplete: Some(base.incomplete),
+                    current_incomplete: Some(cur.incomplete),
+                });
+            }
+            (None, None) => unreachable!("path came from base_map or cur_map"),
+        }
+    }
+
+    // Rank known deltas by magnitude of change (so large shrinkage is never hidden
+    // behind small growth), followed by uncertain missing folders sorted by known size.
+    diffs.sort_by(|a, b| {
+        let cmp_opt_abs = |x: Option<i128>, y: Option<i128>| match (x, y) {
+            (Some(xv), Some(yv)) => yv.unsigned_abs().cmp(&xv.unsigned_abs()),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        let known_alloc = |f: &FolderDiff| {
+            f.current_allocated_bytes
+                .or(f.baseline_allocated_bytes)
+                .unwrap_or(0)
+        };
+        cmp_opt_abs(a.allocated_bytes_delta, b.allocated_bytes_delta)
+            .then_with(|| cmp_opt_abs(a.logical_bytes_delta, b.logical_bytes_delta))
+            .then_with(|| known_alloc(b).cmp(&known_alloc(a)))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    Ok(diffs)
 }
 
 /// Compare two validated [`SavedReport`]s of the same root deterministically.
@@ -1006,6 +1240,16 @@ pub fn compare_reports(
     let cur_set: BTreeSet<&str> = current.files.iter().map(String::as_str).collect();
     let owned = |s: &&str| (*s).to_owned();
 
+    let folder_diffs = match (&baseline.folders, &current.folders) {
+        (Some(base_folders), Some(cur_folders)) => Some(compute_folder_diffs(
+            base_folders,
+            cur_folders,
+            baseline.incomplete,
+            current.incomplete,
+        )?),
+        _ => None,
+    };
+
     Ok(ReportDiff {
         baseline_file_count: baseline.file_count,
         current_file_count: current.file_count,
@@ -1016,6 +1260,7 @@ pub fn compare_reports(
         removed_files: base_set.difference(&cur_set).map(owned).collect(),
         baseline_incomplete: baseline.incomplete,
         current_incomplete: current.incomplete,
+        folder_diffs,
     })
 }
 
@@ -1037,8 +1282,21 @@ fn write_path_list(out: &mut String, title: &str, paths: &[String]) {
     }
 }
 
+fn folder_change_label(kind: FolderChangeKind) -> &'static str {
+    match kind {
+        FolderChangeKind::Added => "Added",
+        FolderChangeKind::Removed => "Removed",
+        FolderChangeKind::NotObservedInBaseline => "NOT OBSERVED IN BASELINE",
+        FolderChangeKind::NotObservedInCurrent => "NOT OBSERVED",
+        FolderChangeKind::Changed => "Changed",
+        FolderChangeKind::Unchanged => "Unchanged",
+    }
+}
+
 /// Format a human-readable comparison summary.
 pub fn format_report_diff(diff: &ReportDiff) -> String {
+    const MAX_DISPLAYED_FOLDERS: usize = 20;
+
     let mut out = String::new();
     let _ = writeln!(out, "Baseline files: {}", diff.baseline_file_count);
     let _ = writeln!(out, "Current files: {}", diff.current_file_count);
@@ -1069,6 +1327,80 @@ pub fn format_report_diff(diff: &ReportDiff) -> String {
             out,
             "Apparent additions or removals may be caused by skipped mount points or scan errors."
         );
+    }
+
+    match &diff.folder_diffs {
+        None => {
+            let _ = writeln!(
+                out,
+                "Folder comparison: unavailable (requires schema v2 reports for both baseline and current)"
+            );
+        }
+        Some(folders) => {
+            let changed: Vec<&FolderDiff> = folders
+                .iter()
+                .filter(|f| f.kind != FolderChangeKind::Unchanged)
+                .collect();
+            let _ = writeln!(
+                out,
+                "Folder changes: {} (showing up to {MAX_DISPLAYED_FOLDERS})",
+                changed.len()
+            );
+            if diff.baseline_incomplete || diff.current_incomplete {
+                let _ = writeln!(
+                    out,
+                    "Note: folder differences are observed differences, not confirmed growth or shrinkage."
+                );
+            }
+            if changed.is_empty() {
+                let _ = writeln!(out, "  (none)");
+            } else {
+                for f in changed.iter().take(MAX_DISPLAYED_FOLDERS) {
+                    let display_path = if f.path.is_empty() {
+                        "/".to_string()
+                    } else {
+                        escape_for_terminal(&f.path)
+                    };
+                    let label = folder_change_label(f.kind);
+                    let inc_tag = if f.baseline_incomplete == Some(true)
+                        || f.current_incomplete == Some(true)
+                    {
+                        " [INCOMPLETE]"
+                    } else {
+                        ""
+                    };
+                    match f.kind {
+                        FolderChangeKind::NotObservedInBaseline => {
+                            let _ = writeln!(
+                                out,
+                                "  [{label}] {display_path}: delta unknown (current alloc {} B, log {} B, files {}){inc_tag}",
+                                f.current_allocated_bytes.unwrap_or(0),
+                                f.current_logical_bytes.unwrap_or(0),
+                                f.current_file_count.unwrap_or(0),
+                            );
+                        }
+                        FolderChangeKind::NotObservedInCurrent => {
+                            let _ = writeln!(
+                                out,
+                                "  [{label}] {display_path}: delta unknown (baseline alloc {} B, log {} B, files {}){inc_tag}",
+                                f.baseline_allocated_bytes.unwrap_or(0),
+                                f.baseline_logical_bytes.unwrap_or(0),
+                                f.baseline_file_count.unwrap_or(0),
+                            );
+                        }
+                        _ => {
+                            let _ = writeln!(
+                                out,
+                                "  [{label}] {display_path}: alloc {} B, log {} B, files {}{inc_tag}",
+                                format_signed_delta(f.allocated_bytes_delta.unwrap_or(0)),
+                                format_signed_delta(f.logical_bytes_delta.unwrap_or(0)),
+                                format_signed_delta(f.file_count_delta.unwrap_or(0)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     write_path_list(&mut out, "Added files", &diff.added_files);
@@ -1821,5 +2153,321 @@ mod tests {
             no_folders.to_json_pretty(),
             Err(ReportError::InvalidReport { .. })
         ));
+    }
+
+    fn v2_with_folders(
+        root: &str,
+        file_count: u64,
+        total_bytes: u64,
+        allocated_bytes: u64,
+        incomplete: bool,
+        folders: Vec<SavedFolderSummary>,
+    ) -> SavedReport {
+        let count = usize::try_from(file_count).expect("small test file_count");
+        let files: Vec<String> = (0..count).map(|i| format!("f{i}.bin")).collect();
+        let file_sizes: Vec<SavedFileSizes> = (0..count)
+            .map(|i| SavedFileSizes {
+                logical_bytes: if i == 0 { total_bytes } else { 0 },
+                allocated_bytes: if i == 0 { allocated_bytes } else { 0 },
+            })
+            .collect();
+        SavedReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            root: root.to_string(),
+            incomplete,
+            file_count,
+            total_bytes,
+            allocated_bytes,
+            deduplicated_hard_links: 0,
+            largest_files: vec![],
+            files,
+            file_sizes: Some(file_sizes),
+            folders: Some(folders),
+            skipped_symlinks: vec![],
+            skipped_mount_points: vec![],
+            errors: if incomplete {
+                vec![SavedScanEntryError {
+                    path: "err".to_string(),
+                    message: "denied".to_string(),
+                }]
+            } else {
+                vec![]
+            },
+        }
+    }
+
+    #[test]
+    fn m10_3_folder_diff_added_removed_changed_unchanged_and_abs_sort() {
+        let baseline = v2_with_folders(
+            "/tmp/cmp",
+            10,
+            1000,
+            50000,
+            false,
+            vec![
+                SavedFolderSummary {
+                    path: String::new(),
+                    file_count: 10,
+                    logical_bytes: 1000,
+                    allocated_bytes: 50000,
+                    incomplete: false,
+                },
+                SavedFolderSummary {
+                    path: "shrank_big".to_string(),
+                    file_count: 5,
+                    logical_bytes: 500,
+                    allocated_bytes: 40000,
+                    incomplete: false,
+                },
+                SavedFolderSummary {
+                    path: "grew_small".to_string(),
+                    file_count: 2,
+                    logical_bytes: 100,
+                    allocated_bytes: 4096,
+                    incomplete: false,
+                },
+                SavedFolderSummary {
+                    path: "removed_dir".to_string(),
+                    file_count: 1,
+                    logical_bytes: 50,
+                    allocated_bytes: 2048,
+                    incomplete: false,
+                },
+                SavedFolderSummary {
+                    path: "same".to_string(),
+                    file_count: 1,
+                    logical_bytes: 10,
+                    allocated_bytes: 1024,
+                    incomplete: false,
+                },
+            ],
+        );
+
+        let current = v2_with_folders(
+            "/tmp/cmp",
+            9,
+            900,
+            30000,
+            false,
+            vec![
+                SavedFolderSummary {
+                    path: String::new(),
+                    file_count: 9,
+                    logical_bytes: 900,
+                    allocated_bytes: 30000,
+                    incomplete: false,
+                },
+                SavedFolderSummary {
+                    path: "shrank_big".to_string(),
+                    file_count: 1,
+                    logical_bytes: 100,
+                    allocated_bytes: 10000, // -30000 alloc
+                    incomplete: false,
+                },
+                SavedFolderSummary {
+                    path: "grew_small".to_string(),
+                    file_count: 3,
+                    logical_bytes: 200,
+                    allocated_bytes: 8192, // +4096 alloc
+                    incomplete: false,
+                },
+                SavedFolderSummary {
+                    path: "added_dir".to_string(),
+                    file_count: 2,
+                    logical_bytes: 150,
+                    allocated_bytes: 12288, // +12288 alloc
+                    incomplete: false,
+                },
+                SavedFolderSummary {
+                    path: "same".to_string(),
+                    file_count: 1,
+                    logical_bytes: 10,
+                    allocated_bytes: 1024,
+                    incomplete: false,
+                },
+            ],
+        );
+
+        let diff = compare_reports(&baseline, &current).expect("compare v2");
+        let folders = diff.folder_diffs.as_ref().expect("folder diffs present");
+        let order: Vec<&str> = folders.iter().map(|f| f.path.as_str()).collect();
+        // Ranked by |allocated_delta| descending: shrank_big (30000), "" (20000),
+        // added_dir (12288), grew_small (4096), removed_dir (2048), same (0).
+        assert_eq!(
+            order,
+            vec![
+                "shrank_big",
+                "",
+                "added_dir",
+                "grew_small",
+                "removed_dir",
+                "same"
+            ]
+        );
+
+        assert_eq!(folders[0].kind, FolderChangeKind::Changed);
+        assert!(folders[0].is_shrinking());
+        assert_eq!(folders[0].allocated_bytes_delta, Some(-30000));
+        assert_eq!(folders[2].kind, FolderChangeKind::Added);
+        assert!(folders[2].is_growing());
+        assert_eq!(folders[2].baseline_allocated_bytes, None);
+        assert_eq!(folders[2].current_allocated_bytes, Some(12288));
+        assert_eq!(folders[2].allocated_bytes_delta, Some(12288));
+        assert_eq!(folders[4].kind, FolderChangeKind::Removed);
+        assert_eq!(folders[4].baseline_allocated_bytes, Some(2048));
+        assert_eq!(folders[4].current_allocated_bytes, None);
+        assert_eq!(folders[4].allocated_bytes_delta, Some(-2048));
+        assert_eq!(folders[5].kind, FolderChangeKind::Unchanged);
+
+        let formatted = format_report_diff(&diff);
+        assert!(formatted.contains("[Changed] shrank_big: alloc -30000 B"));
+        assert!(formatted.contains("[Added] added_dir: alloc +12288 B"));
+        assert!(formatted.contains("[Removed] removed_dir: alloc -2048 B"));
+    }
+
+    #[test]
+    fn m10_3_folder_diff_v1_combinations_return_none() {
+        let mut v1 = sample_saved();
+        v1.schema_version = REPORT_SCHEMA_VERSION_V1;
+        v1.file_sizes = None;
+        v1.folders = None;
+        let v2 = sample_saved();
+
+        for (base, cur) in [(&v1, &v1), (&v1, &v2), (&v2, &v1)] {
+            let diff = compare_reports(base, cur).expect("compare with v1");
+            assert!(diff.folder_diffs.is_none());
+            let formatted = format_report_diff(&diff);
+            assert!(formatted.contains("Folder comparison: unavailable"));
+        }
+    }
+
+    #[test]
+    fn m10_3_folder_diff_incomplete_labels_and_flag_flip() {
+        let base_inc = v2_with_folders(
+            "/tmp/inc",
+            1,
+            10,
+            4096,
+            true,
+            vec![SavedFolderSummary {
+                path: "flip".to_string(),
+                file_count: 1,
+                logical_bytes: 10,
+                allocated_bytes: 4096,
+                incomplete: true,
+            }],
+        );
+        let cur_ok = v2_with_folders(
+            "/tmp/inc",
+            2,
+            20,
+            8192,
+            false,
+            vec![
+                SavedFolderSummary {
+                    path: "flip".to_string(),
+                    file_count: 1,
+                    logical_bytes: 10,
+                    allocated_bytes: 4096,
+                    incomplete: false,
+                },
+                SavedFolderSummary {
+                    path: "only_cur".to_string(),
+                    file_count: 1,
+                    logical_bytes: 10,
+                    allocated_bytes: 4096,
+                    incomplete: false,
+                },
+            ],
+        );
+
+        let diff_a = compare_reports(&base_inc, &cur_ok).expect("base incomplete");
+        let folders_a = diff_a.folder_diffs.as_ref().unwrap();
+        let only_cur_a = folders_a.iter().find(|f| f.path == "only_cur").unwrap();
+        assert_eq!(only_cur_a.kind, FolderChangeKind::NotObservedInBaseline);
+        assert_eq!(only_cur_a.allocated_bytes_delta, None);
+        assert_eq!(only_cur_a.logical_bytes_delta, None);
+        assert_eq!(only_cur_a.file_count_delta, None);
+        assert!(!only_cur_a.is_growing());
+        assert!(!only_cur_a.is_shrinking());
+        let text_a = format_report_diff(&diff_a);
+        assert!(text_a.contains("[NOT OBSERVED IN BASELINE] only_cur: delta unknown"));
+        assert!(!text_a.contains("[Added] only_cur"));
+        assert!(text_a.contains("[Changed] flip"));
+        assert!(text_a.contains("[INCOMPLETE]"));
+        assert!(text_a.contains("observed differences, not confirmed growth or shrinkage"));
+
+        let diff_b = compare_reports(&cur_ok, &base_inc).expect("current incomplete");
+        let folders_b = diff_b.folder_diffs.as_ref().unwrap();
+        let only_cur_b = folders_b.iter().find(|f| f.path == "only_cur").unwrap();
+        assert_eq!(only_cur_b.kind, FolderChangeKind::NotObservedInCurrent);
+        assert_eq!(only_cur_b.allocated_bytes_delta, None);
+        assert_eq!(only_cur_b.logical_bytes_delta, None);
+        assert_eq!(only_cur_b.file_count_delta, None);
+        let text_b = format_report_diff(&diff_b);
+        assert!(text_b.contains("[NOT OBSERVED] only_cur: delta unknown"));
+        assert!(!text_b.contains("[Removed] only_cur"));
+        assert!(text_b.contains("WARNING: COMPARISON INVOLVES INCOMPLETE SCAN(S)"));
+    }
+
+    #[test]
+    fn m10_3_folder_diff_u64_max_case_distinct_and_escaped() {
+        let base_folders = vec![SavedFolderSummary {
+            path: "Cache".to_string(),
+            file_count: 0,
+            logical_bytes: 0,
+            allocated_bytes: 0,
+            incomplete: false,
+        }];
+        let cur_folders = vec![
+            SavedFolderSummary {
+                path: "Cache".to_string(),
+                file_count: 0,
+                logical_bytes: 0,
+                allocated_bytes: u64::MAX,
+                incomplete: false,
+            },
+            SavedFolderSummary {
+                path: "cache\x1b[31m".to_string(),
+                file_count: 0,
+                logical_bytes: 0,
+                allocated_bytes: 0,
+                incomplete: false,
+            },
+        ];
+
+        let folders =
+            compute_folder_diffs(&base_folders, &cur_folders, false, false).expect("edge diff");
+        assert_eq!(folders.len(), 2, "case-distinct paths must not merge");
+        assert_eq!(folders[0].allocated_bytes_delta, Some(i128::from(u64::MAX)));
+
+        let base = v2_with_folders("/tmp/edge", 0, 0, 0, false, base_folders);
+        let cur = v2_with_folders("/tmp/edge", 1, 0, u64::MAX, false, cur_folders);
+        let diff = compare_reports(&base, &cur).expect("edge compare");
+        let formatted = format_report_diff(&diff);
+        assert!(!formatted.contains('\x1b'));
+    }
+
+    #[test]
+    fn m10_3_folder_diff_empty_v2_reports() {
+        let empty = v2_with_folders(
+            "/tmp/empty",
+            0,
+            0,
+            0,
+            false,
+            vec![SavedFolderSummary {
+                path: String::new(),
+                file_count: 0,
+                logical_bytes: 0,
+                allocated_bytes: 0,
+                incomplete: false,
+            }],
+        );
+        let diff = compare_reports(&empty, &empty).expect("empty compare");
+        let folders = diff.folder_diffs.as_ref().unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].kind, FolderChangeKind::Unchanged);
+        assert_eq!(folders[0].allocated_bytes_delta, Some(0));
     }
 }

@@ -496,4 +496,52 @@ fn cli_compare_works_between_v1_and_v2_reports() {
     assert!(stdout.contains("Estimated logical size change: +2 bytes"));
     assert!(stdout.contains("added.txt"));
     assert!(stdout.contains("removed.txt"));
+    assert!(stdout.contains("Folder comparison: unavailable"));
+}
+
+#[test]
+fn cli_compare_v2_reports_folder_changes_and_abs_sort() {
+    let temp = TempRootGuard::new();
+    let scan_root = temp.path().join("tree");
+    fs::create_dir(&scan_root).expect("create tree");
+    fs::create_dir(scan_root.join("big_drop")).expect("create big_drop");
+    fs::write(scan_root.join("big_drop/data.bin"), vec![1u8; 16384]).expect("write big_drop");
+
+    let base_json = temp.path().join("base.json");
+    let cur_json = temp.path().join("cur.json");
+    let bin = env!("CARGO_BIN_EXE_cleanlens");
+
+    let s1 = Command::new(bin)
+        .arg("scan")
+        .arg(&scan_root)
+        .arg("--json-out")
+        .arg(&base_json)
+        .output()
+        .expect("baseline scan");
+    assert_eq!(s1.status.code(), Some(0));
+
+    fs::write(scan_root.join("big_drop/data.bin"), b"x").expect("shrink big_drop");
+    fs::create_dir(scan_root.join("new_dir")).expect("create new_dir");
+    fs::write(scan_root.join("new_dir/n.txt"), b"hi").expect("write new_dir file");
+
+    let s2 = Command::new(bin)
+        .arg("scan")
+        .arg(&scan_root)
+        .arg("--json-out")
+        .arg(&cur_json)
+        .output()
+        .expect("current scan");
+    assert_eq!(s2.status.code(), Some(0));
+
+    let cmp = Command::new(bin)
+        .arg("compare")
+        .arg(&base_json)
+        .arg(&cur_json)
+        .output()
+        .expect("compare v2 reports");
+    assert_eq!(cmp.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&cmp.stdout);
+    assert!(stdout.contains("Folder changes:"));
+    assert!(stdout.contains("[Changed] big_drop:"));
+    assert!(stdout.contains("[Added] new_dir:"));
 }

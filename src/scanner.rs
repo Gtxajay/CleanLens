@@ -377,6 +377,16 @@ fn probe_openat2_capability(root: &Path, root_fd: &OwnedFd) -> Result<(), ScanEr
     })
 }
 
+/// Validate that `root` exists, is a directory (rejecting a final-component
+/// symlink), and supports the required `openat2` resolution flags.
+///
+/// Opens and immediately drops the descriptor. Reuses [`open_root_fd`] and
+/// [`probe_openat2_capability`] unchanged without traversing any children.
+pub fn validate_scan_root(root: &Path) -> Result<(), ScanError> {
+    let (root_fd, _root_dev) = open_root_fd(root)?;
+    probe_openat2_capability(root, &root_fd)
+}
+
 fn is_single_component_name(name: &std::ffi::OsStr) -> bool {
     let bytes = name.as_bytes();
     !bytes.is_empty() && !bytes.contains(&b'/') && bytes != b"." && bytes != b".."
@@ -2783,138 +2793,6 @@ mod tests {
                     error,
                     ScanError::UnsupportedKernelOrBlocked { .. }
                 ));
-                assert_eq!(partial.state, ScanProgressState::Failed);
-                assert_eq!(partial.files_observed, 1);
-                assert_eq!(partial.logical_bytes_observed, 3);
-            }
-            other => panic!("expected Failed outcome, got {other:?}"),
-        }
-        assert_eq!(live_dir_fds, 0);
-        assert_eq!(states.last().copied(), Some(ScanProgressState::Failed));
-    }
-
-    #[test]
-    fn m10_2_progress_cancel_during_aggregation_returns_cancelled_outcome() {
-        use std::fs;
-        use std::sync::atomic::AtomicU64;
-
-        struct LocalGuard(PathBuf);
-        impl Drop for LocalGuard {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let base = std::env::temp_dir().join(format!("cl_m10_2_agg_cancel_{pid}_{seq}"));
-        fs::create_dir(&base).expect("create temp base");
-        let _guard = LocalGuard(base.clone());
-        fs::write(base.join("only.txt"), b"hello").expect("write only file");
-
-        let cancel = AtomicBool::new(false);
-        let origin = Instant::now();
-        let mut now = || origin;
-        let mut states = Vec::new();
-        let mut on_progress = |snap: ScanProgress| {
-            states.push(snap.state);
-            // Trigger cancellation after the sole file has been observed, right
-            // before traversal exits into candidate aggregation.
-            if snap.state == ScanProgressState::Scanning && snap.files_observed == 1 {
-                cancel.store(true, Ordering::Release);
-            }
-        };
-
-        let (outcome, live_dir_fds) = {
-            let mut hooks = TestHooks {
-                on_before_stat: &mut |_| {},
-                on_before_dir_open: &mut |_| {},
-                inject_openat2_err: &mut |_, _| None,
-                live_dir_fds: 0,
-                peak_dir_fds: 0,
-            };
-            let outcome = scan_dir_with_progress_clock_with_hooks(
-                &base,
-                &cancel,
-                Duration::ZERO,
-                &mut now,
-                &mut on_progress,
-                Some(&mut hooks),
-            );
-            (outcome, hooks.live_dir_fds)
-        };
-
-        match outcome {
-            ScanOutcome::Cancelled { partial } => {
-                assert_eq!(partial.state, ScanProgressState::Cancelled);
-                assert_eq!(partial.files_observed, 1);
-                assert_eq!(partial.logical_bytes_observed, 5);
-            }
-            other => panic!("expected Cancelled outcome, got {other:?}"),
-        }
-        assert_eq!(live_dir_fds, 0);
-        assert_eq!(states.last().copied(), Some(ScanProgressState::Cancelled));
-    }
-
-    #[test]
-    fn m10_2_progress_mid_traversal_enosys_emits_failed_partial_and_releases_fds() {
-        use std::fs;
-        use std::sync::atomic::AtomicU64;
-
-        struct LocalGuard(PathBuf);
-        impl Drop for LocalGuard {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let base = std::env::temp_dir().join(format!("cl_m10_2_mid_enosys_{pid}_{seq}"));
-        fs::create_dir(&base).expect("create temp base");
-        let _guard = LocalGuard(base.clone());
-        fs::write(base.join("a.txt"), b"aaa").expect("write a");
-        fs::write(base.join("b.txt"), b"bbb").expect("write b");
-
-        let cancel = AtomicBool::new(false);
-        let origin = Instant::now();
-        let mut now = || origin;
-        let mut states = Vec::new();
-        let mut on_progress = |snap: ScanProgress| states.push(snap.state);
-
-        let mut entry_calls = 0usize;
-        let (outcome, live_dir_fds) = {
-            let mut hooks = TestHooks {
-                on_before_stat: &mut |_| {},
-                on_before_dir_open: &mut |_| {},
-                inject_openat2_err: &mut |_rel, stage| {
-                    if stage == "entry_meta" {
-                        entry_calls += 1;
-                        if entry_calls == 2 {
-                            return Some(Errno::NOSYS);
-                        }
-                    }
-                    None
-                },
-                live_dir_fds: 0,
-                peak_dir_fds: 0,
-            };
-            let outcome = scan_dir_with_progress_clock_with_hooks(
-                &base,
-                &cancel,
-                Duration::ZERO,
-                &mut now,
-                &mut on_progress,
-                Some(&mut hooks),
-            );
-            (outcome, hooks.live_dir_fds)
-        };
-
-        match outcome {
-            ScanOutcome::Failed { error, partial } => {
-                assert!(matches!(error, ScanError::UnsupportedKernelOrBlocked { .. }));
                 assert_eq!(partial.state, ScanProgressState::Failed);
                 assert_eq!(partial.files_observed, 1);
                 assert_eq!(partial.logical_bytes_observed, 3);

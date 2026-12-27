@@ -3,9 +3,9 @@ use std::fmt::Display;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -22,8 +22,34 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 
+use crate::explain::{EvidenceLevel, explain_folder, format_folder_explanation};
 use crate::report::escape_for_terminal;
-use crate::scanner::{ScanError, ScanReport, scan_dir_cancellable};
+use crate::scanner::{
+    FolderSummary, ScanError, ScanOutcome, ScanProgress, ScanReport, scan_dir_cancellable,
+    scan_dir_with_progress, validate_scan_root,
+};
+
+/// Active sub-view within a finished Results screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultsView {
+    /// Direct-child browsing with sorting and search.
+    Browse,
+    /// Global largest-folders list ranked across all `FolderSummary` entries.
+    LargestFolders,
+}
+
+fn build_largest_folder_indices(report: &ScanReport) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..report.folders.len()).collect();
+    indices.sort_by(|&a, &b| {
+        let fa = &report.folders[a];
+        let fb = &report.folders[b];
+        fb.allocated_bytes
+            .cmp(&fa.allocated_bytes)
+            .then_with(|| fb.logical_bytes.cmp(&fa.logical_bytes))
+            .then_with(|| fa.path.cmp(&fb.path))
+    });
+    indices
+}
 
 /// Active sort order for the TUI browse list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,9 +282,19 @@ impl BrowseState {
     }
 }
 
-/// Lifecycle state of the TUI's background directory scan.
+/// Lifecycle state of the TUI's scan workflow.
 #[derive(Debug, Clone)]
 pub enum TuiScanState {
+    /// Initial pre-scan screen with directory path entry and no automatic scan.
+    Dashboard {
+        input: String,
+        editing_path: bool,
+        validation_error: Option<String>,
+    },
+    /// Pre-scan confirmation showing read-only safety guarantees before starting.
+    Confirm {
+        root: PathBuf,
+    },
     Scanning,
     Completed(ScanReport),
     Incomplete(ScanReport),
@@ -266,19 +302,56 @@ pub enum TuiScanState {
     FatalError(String),
 }
 
-/// TUI application state backed strictly by an in-memory [`ScanReport`].
+/// TUI application state backed strictly by an in-memory [`ScanReport`] or
+/// bounded [`ScanProgress`] snapshot.
 #[derive(Debug, Clone)]
 pub struct TuiApp {
     pub root: String,
     pub state: TuiScanState,
     pub browse: BrowseState,
+    /// Active sub-view on the Results screen (`Browse` or `LargestFolders`).
+    pub results_view: ResultsView,
+    /// Indices into `ScanReport::folders` ranked by allocated bytes desc,
+    /// logical bytes desc, path asc.
+    pub largest_folder_indices: Vec<usize>,
+    /// Selected index inside `largest_folder_indices`.
+    pub largest_selected: usize,
+    /// Latest throttled live progress snapshot while scanning (or on completion).
+    pub live_progress: Option<ScanProgress>,
+    /// Partial progress snapshot retained when a scan is cancelled or fails.
+    pub partial_progress: Option<ScanProgress>,
 }
 
 impl TuiApp {
+    /// Construct a [`TuiApp`] on the initial [`TuiScanState::Dashboard`] screen.
+    ///
+    /// A supplied `initial_path` prefills the input field without starting a scan.
+    pub fn dashboard(initial_path: Option<&Path>) -> Self {
+        let input = initial_path
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let editing_path = input.is_empty();
+        Self {
+            root: input.clone(),
+            state: TuiScanState::Dashboard {
+                input,
+                editing_path,
+                validation_error: None,
+            },
+            browse: BrowseState::default(),
+            results_view: ResultsView::Browse,
+            largest_folder_indices: Vec::new(),
+            largest_selected: 0,
+            live_progress: None,
+            partial_progress: None,
+        }
+    }
+
     /// Construct a [`TuiApp`] from a scan root and completed [`ScanReport`].
     pub fn new(root: &Path, report: ScanReport) -> Self {
         let mut browse = BrowseState::default();
         browse.rebuild(&report);
+        let largest_folder_indices = build_largest_folder_indices(&report);
         let state = if report.is_incomplete() {
             TuiScanState::Incomplete(report)
         } else {
@@ -288,6 +361,11 @@ impl TuiApp {
             root: root.to_string_lossy().into_owned(),
             state,
             browse,
+            results_view: ResultsView::Browse,
+            largest_folder_indices,
+            largest_selected: 0,
+            live_progress: None,
+            partial_progress: None,
         }
     }
 
@@ -297,6 +375,11 @@ impl TuiApp {
             root: root.to_string_lossy().into_owned(),
             state: TuiScanState::Scanning,
             browse: BrowseState::default(),
+            results_view: ResultsView::Browse,
+            largest_folder_indices: Vec::new(),
+            largest_selected: 0,
+            live_progress: None,
+            partial_progress: None,
         }
     }
 
@@ -306,6 +389,11 @@ impl TuiApp {
             root: root.to_string_lossy().into_owned(),
             state: TuiScanState::Cancelled,
             browse: BrowseState::default(),
+            results_view: ResultsView::Browse,
+            largest_folder_indices: Vec::new(),
+            largest_selected: 0,
+            live_progress: None,
+            partial_progress: None,
         }
     }
 
@@ -315,6 +403,56 @@ impl TuiApp {
             root: root.to_string_lossy().into_owned(),
             state: TuiScanState::FatalError(message.into()),
             browse: BrowseState::default(),
+            results_view: ResultsView::Browse,
+            largest_folder_indices: Vec::new(),
+            largest_selected: 0,
+            live_progress: None,
+            partial_progress: None,
+        }
+    }
+
+    /// Return from Results back to the Dashboard without starting a scan.
+    pub fn return_to_dashboard(&mut self) {
+        let input = self.root.clone();
+        self.browse = BrowseState::default();
+        self.results_view = ResultsView::Browse;
+        self.largest_folder_indices.clear();
+        self.largest_selected = 0;
+        self.live_progress = None;
+        self.partial_progress = None;
+        self.state = TuiScanState::Dashboard {
+            input,
+            editing_path: false,
+            validation_error: None,
+        };
+    }
+
+    /// Toggle between `Browse` and `LargestFolders` views on the Results screen.
+    pub fn toggle_results_view(&mut self) {
+        if self.report().is_none() {
+            return;
+        }
+        self.results_view = match self.results_view {
+            ResultsView::Browse => ResultsView::LargestFolders,
+            ResultsView::LargestFolders => ResultsView::Browse,
+        };
+    }
+
+    /// Return the currently highlighted [`FolderSummary`] for explanation display.
+    pub fn selected_folder(&self) -> Option<&FolderSummary> {
+        let report = self.report()?;
+        match self.results_view {
+            ResultsView::LargestFolders => self
+                .largest_folder_indices
+                .get(self.largest_selected)
+                .and_then(|&idx| report.folders.get(idx)),
+            ResultsView::Browse => match self.browse.entries.get(self.browse.selected) {
+                Some(&BrowseEntry::Folder(idx)) => report.folders.get(idx),
+                _ => self
+                    .browse
+                    .current_folder_idx
+                    .and_then(|idx| report.folders.get(idx)),
+            },
         }
     }
 
@@ -322,13 +460,194 @@ impl TuiApp {
     pub fn report(&self) -> Option<&ScanReport> {
         match &self.state {
             TuiScanState::Completed(report) | TuiScanState::Incomplete(report) => Some(report),
-            TuiScanState::Scanning | TuiScanState::Cancelled | TuiScanState::FatalError(_) => None,
+            TuiScanState::Dashboard { .. }
+            | TuiScanState::Confirm { .. }
+            | TuiScanState::Scanning
+            | TuiScanState::Cancelled
+            | TuiScanState::FatalError(_) => None,
         }
     }
 
     /// Returns `true` when the underlying scan report is incomplete.
     pub fn is_incomplete(&self) -> bool {
         matches!(self.state, TuiScanState::Incomplete(_))
+    }
+
+    /// Validate the Dashboard path with [`validate_scan_root`] and move to
+    /// [`TuiScanState::Confirm`] on success.
+    pub fn validate_and_confirm(&mut self) -> bool {
+        let input = match &self.state {
+            TuiScanState::Dashboard { input, .. } => input.clone(),
+            _ => return false,
+        };
+        if input.is_empty() {
+            self.state = TuiScanState::Dashboard {
+                input,
+                editing_path: true,
+                validation_error: Some("Please enter a directory path.".to_string()),
+            };
+            return false;
+        }
+        let path = PathBuf::from(&input);
+        match validate_scan_root(&path) {
+            Ok(()) => {
+                self.root = input;
+                self.state = TuiScanState::Confirm { root: path };
+                true
+            }
+            Err(err) => {
+                self.state = TuiScanState::Dashboard {
+                    input,
+                    editing_path: false,
+                    validation_error: Some(format!("{err:?}")),
+                };
+                false
+            }
+        }
+    }
+
+    /// Revalidate the confirmed root immediately before spawning the scan worker.
+    ///
+    /// On failure, transitions back to [`TuiScanState::Dashboard`] with the error.
+    pub fn revalidate_for_scan(&mut self) -> Option<PathBuf> {
+        let root = match &self.state {
+            TuiScanState::Confirm { root } => root.clone(),
+            _ => return None,
+        };
+        match validate_scan_root(&root) {
+            Ok(()) => {
+                self.root = root.to_string_lossy().into_owned();
+                self.live_progress = None;
+                self.partial_progress = None;
+                self.state = TuiScanState::Scanning;
+                Some(root)
+            }
+            Err(err) => {
+                let input = root.to_string_lossy().into_owned();
+                self.state = TuiScanState::Dashboard {
+                    input,
+                    editing_path: false,
+                    validation_error: Some(format!("Root revalidation failed: {err:?}")),
+                };
+                None
+            }
+        }
+    }
+
+    /// Apply a [`ScanOutcome`] from [`scan_dir_with_progress`].
+    pub fn apply_scan_outcome(&mut self, outcome: ScanOutcome) -> Option<ScanError> {
+        match outcome {
+            ScanOutcome::Completed { report, progress } => {
+                self.live_progress = Some(progress);
+                self.partial_progress = None;
+                self.apply_worker_result(Ok(report))
+            }
+            ScanOutcome::Cancelled { partial } => {
+                self.live_progress = Some(partial);
+                self.partial_progress = Some(partial);
+                self.apply_worker_result(Err(ScanError::Cancelled))
+            }
+            ScanOutcome::Failed { error, partial } => {
+                self.live_progress = Some(partial);
+                self.partial_progress = Some(partial);
+                self.apply_worker_result(Err(error))
+            }
+        }
+    }
+
+    /// Handle a key press on the Dashboard screen.
+    pub fn handle_dashboard_key(&mut self, key: KeyEvent) {
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
+        let (mut input, editing_path) = match &self.state {
+            TuiScanState::Dashboard {
+                input,
+                editing_path,
+                ..
+            } => (input.clone(), *editing_path),
+            _ => return,
+        };
+
+        if editing_path {
+            match key.code {
+                KeyCode::Esc => {
+                    self.state = TuiScanState::Dashboard {
+                        input,
+                        editing_path: false,
+                        validation_error: None,
+                    };
+                }
+                KeyCode::Enter => {
+                    self.state = TuiScanState::Dashboard {
+                        input,
+                        editing_path: false,
+                        validation_error: None,
+                    };
+                    self.validate_and_confirm();
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                    self.state = TuiScanState::Dashboard {
+                        input,
+                        editing_path: true,
+                        validation_error: None,
+                    };
+                }
+                KeyCode::Char(ch)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    input.push(ch);
+                    self.state = TuiScanState::Dashboard {
+                        input,
+                        editing_path: true,
+                        validation_error: None,
+                    };
+                }
+                _ => {}
+            }
+        } else {
+            match key.code {
+                KeyCode::Enter => {
+                    self.validate_and_confirm();
+                }
+                KeyCode::Char('e') | KeyCode::Char('/') => {
+                    self.state = TuiScanState::Dashboard {
+                        input,
+                        editing_path: true,
+                        validation_error: None,
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Handle a key press on the Confirmation screen.
+    ///
+    /// Returns `Some(root)` only when the user explicitly confirms AND immediate
+    /// revalidation via [`validate_scan_root`] succeeds.
+    pub fn handle_confirm_key(&mut self, key: KeyEvent) -> Option<PathBuf> {
+        if key.kind != KeyEventKind::Press {
+            return None;
+        }
+        let root = match &self.state {
+            TuiScanState::Confirm { root } => root.clone(),
+            _ => return None,
+        };
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => self.revalidate_for_scan(),
+            KeyCode::Esc | KeyCode::Char('b') | KeyCode::Char('n') | KeyCode::Char('N') => {
+                self.state = TuiScanState::Dashboard {
+                    input: root.to_string_lossy().into_owned(),
+                    editing_path: false,
+                    validation_error: None,
+                };
+                None
+            }
+            _ => None,
+        }
     }
 
     /// Apply a worker result, returning any fatal non-cancellation [`ScanError`].
@@ -343,6 +662,9 @@ impl TuiApp {
                 self.browse.search_active = false;
                 self.browse.selected = 0;
                 self.browse.rebuild(&report);
+                self.largest_folder_indices = build_largest_folder_indices(&report);
+                self.largest_selected = 0;
+                self.results_view = ResultsView::Browse;
                 self.state = if report.is_incomplete() {
                     TuiScanState::Incomplete(report)
                 } else {
@@ -518,6 +840,44 @@ impl TuiApp {
             return;
         }
 
+        if self.results_view == ResultsView::LargestFolders {
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if self.largest_selected > 0 {
+                        self.largest_selected -= 1;
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if self.largest_selected + 1 < self.largest_folder_indices.len() {
+                        self.largest_selected += 1;
+                    }
+                }
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                    let target = self
+                        .largest_folder_indices
+                        .get(self.largest_selected)
+                        .and_then(|&idx| self.report().map(|r| r.folders[idx].path.clone()));
+                    if let Some(dir) = target {
+                        self.browse.current_dir = dir;
+                        self.browse.search_query.clear();
+                        self.browse.search_active = false;
+                        self.browse.selected = 0;
+                        if let Some(report_ref) = match &self.state {
+                            TuiScanState::Completed(r) | TuiScanState::Incomplete(r) => Some(r),
+                            _ => None,
+                        } {
+                            self.browse.rebuild(report_ref);
+                        }
+                        self.results_view = ResultsView::Browse;
+                    }
+                }
+                KeyCode::Char('f') | KeyCode::Tab => self.toggle_results_view(),
+                KeyCode::Char('d') => self.return_to_dashboard(),
+                _ => {}
+            }
+            return;
+        }
+
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => self.select_prev(),
             KeyCode::Down | KeyCode::Char('j') => self.select_next(),
@@ -529,6 +889,8 @@ impl TuiApp {
             }
             KeyCode::Char('/') => self.start_search(),
             KeyCode::Char('c') => self.clear_search(),
+            KeyCode::Char('f') | KeyCode::Tab => self.toggle_results_view(),
+            KeyCode::Char('d') => self.return_to_dashboard(),
             KeyCode::Char('s') => self.cycle_sort_mode(),
             KeyCode::Char('1') => self.set_sort_mode(SortMode::AllocatedBytes),
             KeyCode::Char('2') => self.set_sort_mode(SortMode::LogicalBytes),
@@ -568,6 +930,7 @@ impl Drop for TerminalGuard {
 struct WorkerGuard {
     cancel: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    latest_progress: Arc<Mutex<Option<ScanProgress>>>,
 }
 
 impl WorkerGuard {
@@ -575,6 +938,7 @@ impl WorkerGuard {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let worker_root = root.to_path_buf();
+        let latest_progress = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::channel();
         let handle = std::thread::Builder::new()
             .name("cleanlens-scan".to_string())
@@ -586,9 +950,47 @@ impl WorkerGuard {
             Self {
                 cancel,
                 handle: Some(handle),
+                latest_progress,
             },
             rx,
         ))
+    }
+
+    fn spawn_with_progress(root: &Path) -> io::Result<(Self, mpsc::Receiver<ScanOutcome>)> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_root = root.to_path_buf();
+        let latest_progress = Arc::new(Mutex::new(None));
+        let worker_progress = Arc::clone(&latest_progress);
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("cleanlens-scan".to_string())
+            .spawn(move || {
+                let outcome = scan_dir_with_progress(
+                    &worker_root,
+                    &worker_cancel,
+                    Duration::from_millis(100),
+                    |snap| {
+                        // Constant-memory latest-snapshot overwrite; never blocks on a full queue.
+                        if let Ok(mut slot) = worker_progress.try_lock() {
+                            *slot = Some(snap);
+                        }
+                    },
+                );
+                let _ = tx.send(outcome);
+            })?;
+        Ok((
+            Self {
+                cancel,
+                handle: Some(handle),
+                latest_progress,
+            },
+            rx,
+        ))
+    }
+
+    fn take_latest_progress(&self) -> Option<ScanProgress> {
+        self.latest_progress.try_lock().ok().and_then(|g| *g)
     }
 
     fn cancel(&self) {
@@ -625,6 +1027,12 @@ fn install_panic_hook() {
 
 fn status_style(label: &str) -> Style {
     match label {
+        "DASHBOARD" => Style::default()
+            .fg(Color::Blue)
+            .add_modifier(Modifier::BOLD),
+        "CONFIRM" => Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
         "COMPLETE" => Style::default()
             .fg(Color::Green)
             .add_modifier(Modifier::BOLD),
@@ -634,12 +1042,168 @@ fn status_style(label: &str) -> Style {
         "SCANNING" => Style::default()
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
-        "CANCELLED" => Style::default()
+        "CANCELLED" | "CANCELLED / PARTIAL" => Style::default()
             .fg(Color::Magenta)
             .add_modifier(Modifier::BOLD),
         "FATAL ERROR" => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         _ => Style::default().add_modifier(Modifier::BOLD),
     }
+}
+
+fn format_progress_lines(progress: &ScanProgress, header_line: &str) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::from(Span::styled(
+            header_line.to_string(),
+            Style::default().fg(Color::Cyan),
+        )),
+        Line::from(format!(
+            "Files found so far (pre-dedup): {}",
+            progress.files_observed
+        )),
+        Line::from(vec![
+            Span::raw("Logical bytes found so far (est.): "),
+            Span::styled(
+                format!("{} B", progress.logical_bytes_observed),
+                Style::default().fg(Color::Cyan),
+            ),
+        ]),
+        Line::from(vec![
+            Span::raw("Allocated bytes found so far (est.): "),
+            Span::styled(
+                format!("{} B", progress.allocated_bytes_observed),
+                Style::default().fg(Color::Green),
+            ),
+        ]),
+        Line::from(format!(
+            "Skipped symlinks: {} | Skipped mounts: {} | Errors: {}",
+            progress.skipped_symlinks, progress.skipped_mount_points, progress.errors
+        )),
+        Line::from(format!(
+            "Elapsed: {:.2}s (no percentage or ETA)",
+            progress.elapsed.as_secs_f64()
+        )),
+        Line::from(Span::styled(
+            "Note: live counts include repeated hard links and may exceed final totals.",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+    if progress.saturated {
+        lines.push(Line::from(Span::styled(
+            "WARNING: one or more live progress counters saturated at u64::MAX.",
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+    lines
+}
+
+fn render_largest_folders_lines(
+    report: &ScanReport,
+    indices: &[usize],
+    selected: usize,
+    viewport_rows: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from(Span::styled(
+        "Folder totals are nested; do not add rows together.",
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    ))];
+    if indices.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (folder summaries unavailable)",
+            Style::default().fg(Color::DarkGray),
+        )));
+        return lines;
+    }
+
+    let max_rows = viewport_rows.saturating_sub(1).max(1);
+    let total = indices.len();
+    let scroll_start = if selected >= max_rows {
+        (selected + 1).saturating_sub(max_rows)
+    } else {
+        0
+    };
+    let scroll_end = (scroll_start + max_rows).min(total);
+    let selected_row_style = Style::default()
+        .bg(Color::DarkGray)
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD);
+
+    for (offset, &folder_idx) in indices[scroll_start..scroll_end].iter().enumerate() {
+        let idx = scroll_start + offset;
+        let is_selected = idx == selected;
+        let marker = if is_selected { ">" } else { " " };
+        let folder = &report.folders[folder_idx];
+        let display_path = if folder.path.as_os_str().is_empty() {
+            "/".to_string()
+        } else {
+            escape_for_terminal(&folder.path.to_string_lossy())
+        };
+        let mut spans = vec![
+            Span::styled(
+                format!("{marker} [DIR]  {display_path}"),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(" | files: {} | ", folder.file_count)),
+            Span::styled(
+                format!("alloc: {} B", folder.allocated_bytes),
+                Style::default().fg(Color::Green),
+            ),
+            Span::raw(" | "),
+            Span::styled(
+                format!("log: {} B", folder.logical_bytes),
+                Style::default().fg(Color::Cyan),
+            ),
+        ];
+        if folder.incomplete {
+            spans.push(Span::styled(
+                " [INCOMPLETE]",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if is_selected {
+            for span in &mut spans {
+                span.style = span.style.patch(selected_row_style);
+            }
+            lines.push(Line::from(spans).style(selected_row_style));
+        } else {
+            lines.push(Line::from(spans));
+        }
+    }
+    lines
+}
+
+fn append_selected_explanation(details: &mut Vec<Line<'static>>, app: &TuiApp) {
+    let Some(folder) = app.selected_folder() else {
+        return;
+    };
+    let explanation = explain_folder(Path::new(&app.root), folder);
+    let level_style = match explanation.evidence_level {
+        EvidenceLevel::Confirmed => Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::BOLD),
+        EvidenceLevel::Likely => Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+        EvidenceLevel::Unknown => Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    };
+    details.push(Line::from(vec![
+        Span::styled(
+            "Explanation ",
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("[{}]", explanation.evidence_level.label()),
+            level_style,
+        ),
+        Span::raw(format!(": {}", format_folder_explanation(&explanation))),
+    ]));
 }
 
 fn render_report_summary(
@@ -896,8 +1460,13 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
     let area = frame.area();
     let (header_h, summary_h, details_h, footer_h) = if area.height < 24 {
         (3, 5, 3, 3)
+    } else if matches!(
+        app.state,
+        TuiScanState::Completed(_) | TuiScanState::Incomplete(_)
+    ) {
+        (4, 9, 8, 3)
     } else {
-        (4, 9, 6, 3)
+        (4, 10, 6, 3)
     };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -921,31 +1490,149 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
         footer_text,
         footer_border_style,
     ) = match &app.state {
-        TuiScanState::Scanning => (
-            "SCANNING",
-            vec![
+        TuiScanState::Dashboard {
+            input,
+            editing_path,
+            validation_error,
+        } => {
+            let cursor = if *editing_path { "_" } else { "" };
+            let target_line = if input.is_empty() {
+                format!("Directory: {cursor}(enter a path)")
+            } else {
+                format!("Directory: {}{cursor}", escape_for_terminal(input))
+            };
+            let mut summary = vec![
                 Line::from(Span::styled(
-                    "Scan in progress...",
-                    Style::default().fg(Color::Cyan),
+                    "CleanLens — See clearly. Understand storage.",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
                 )),
-                Line::from("Reading directory tree safely in background."),
-            ],
-            " Entries ".to_string(),
-            Style::default().fg(Color::Cyan),
-            vec![Line::from(Span::styled(
-                "  (waiting for scan to complete)",
+                Line::from(target_line),
+                Line::from("No scan has started. Press Enter to validate and review safety."),
+            ];
+            if let Some(err) = validation_error {
+                summary.push(Line::from(vec![
+                    Span::styled("Validation error: ", Style::default().fg(Color::Red)),
+                    Span::raw(escape_for_terminal(err)),
+                ]));
+            }
+            let safety = vec![
+                Line::from("• Read-only scan (no deletion or modification)"),
+                Line::from("• Symlinks are never followed"),
+                Line::from("• Descendant mount boundaries are skipped"),
+                Line::from("• Not an atomic filesystem snapshot"),
+            ];
+            let footer = if *editing_path {
+                "Type path | Bksp delete | Enter validate | Esc stop editing | Ctrl+C quit"
+            } else {
+                "Enter validate & confirm | e or / edit path | q/Esc/Ctrl+C quit"
+            };
+            (
+                "DASHBOARD",
+                summary,
+                " Start Scan ".to_string(),
+                Style::default().fg(Color::Blue),
+                safety,
+                vec![Line::from("Ready — waiting for explicit user start.")],
                 Style::default().fg(Color::DarkGray),
-            ))],
-            vec![Line::from("Waiting for background scan to finish.")],
-            Style::default().fg(Color::DarkGray),
-            "Press q, Esc, or Ctrl+C to cancel and exit.",
-            Style::default().fg(Color::DarkGray),
-        ),
+                footer,
+                if *editing_path {
+                    Style::default().fg(Color::Yellow)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                },
+            )
+        }
+        TuiScanState::Confirm { root } => {
+            let safe_root = escape_for_terminal(&root.to_string_lossy());
+            let summary = vec![
+                Line::from(Span::styled(
+                    "Confirm Read-Only Scan",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(format!("Target: {safe_root}")),
+                Line::from("Press Enter or y to revalidate root and start scanning."),
+            ];
+            let safety = vec![
+                Line::from("• Read-only: never deletes or modifies files"),
+                Line::from("• Symlinks are not followed"),
+                Line::from("• Descendant mount boundaries are skipped by default"),
+                Line::from("• Scan may be incomplete due to permissions or changes"),
+                Line::from("• Not an atomic snapshot; cancellation is available"),
+            ];
+            (
+                "CONFIRM",
+                summary,
+                " Read-Only Safety Checklist ".to_string(),
+                Style::default().fg(Color::Yellow),
+                safety,
+                vec![Line::from(
+                    "Root will be revalidated immediately before start.",
+                )],
+                Style::default().fg(Color::Yellow),
+                "Enter/y start scan | Esc/b/n back to Dashboard | Ctrl+C quit",
+                Style::default().fg(Color::Yellow),
+            )
+        }
+        TuiScanState::Scanning => {
+            let summary = if let Some(ref progress) = app.live_progress {
+                format_progress_lines(progress, "Scan in progress...")
+            } else {
+                vec![
+                    Line::from(Span::styled(
+                        "Scan in progress...",
+                        Style::default().fg(Color::Cyan),
+                    )),
+                    Line::from("Reading directory tree safely in background."),
+                ]
+            };
+            (
+                "SCANNING",
+                summary,
+                " Entries ".to_string(),
+                Style::default().fg(Color::Cyan),
+                vec![Line::from(Span::styled(
+                    "  (waiting for scan to complete)",
+                    Style::default().fg(Color::DarkGray),
+                ))],
+                vec![Line::from("Waiting for background scan to finish.")],
+                Style::default().fg(Color::DarkGray),
+                "Press q, Esc, or Ctrl+C to cancel and exit.",
+                Style::default().fg(Color::DarkGray),
+            )
+        }
         TuiScanState::Completed(report) => {
-            let (summary, details) = render_report_summary(report, &app.browse);
-            let (title, title_border_style) = browse_panel_title(app);
+            let (summary, mut details) = render_report_summary(report, &app.browse);
+            append_selected_explanation(&mut details, app);
             let viewport_rows = chunks[2].height.saturating_sub(2) as usize;
-            let browse_lines = render_browse_lines(report, &app.browse, viewport_rows);
+            let (title, title_border_style, browse_lines) = match app.results_view {
+                ResultsView::Browse => {
+                    let (t, s) = browse_panel_title(app);
+                    (
+                        t,
+                        s,
+                        render_browse_lines(report, &app.browse, viewport_rows),
+                    )
+                }
+                ResultsView::LargestFolders => (
+                    format!(
+                        " Largest Folders ({}) — nested totals ",
+                        app.largest_folder_indices.len()
+                    ),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                    render_largest_folders_lines(
+                        report,
+                        &app.largest_folder_indices,
+                        app.largest_selected,
+                        viewport_rows,
+                    ),
+                ),
+            };
             let (footer, footer_style) = if app.browse.search_active {
                 (
                     "Search: type filter | Bksp del | Enter apply | Esc clear",
@@ -953,7 +1640,7 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
                 )
             } else {
                 (
-                    "↑/↓ move | Enter open | Bksp up | / search | c clear | s/1-4 sort | q quit",
+                    "↑/↓ move | Enter open | f largest | / search | s/1-4 sort | d dash | q quit",
                     Style::default().fg(Color::DarkGray),
                 )
             };
@@ -975,10 +1662,34 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
             )
         }
         TuiScanState::Incomplete(report) => {
-            let (summary, details) = render_report_summary(report, &app.browse);
-            let (title, title_border_style) = browse_panel_title(app);
+            let (summary, mut details) = render_report_summary(report, &app.browse);
+            append_selected_explanation(&mut details, app);
             let viewport_rows = chunks[2].height.saturating_sub(2) as usize;
-            let browse_lines = render_browse_lines(report, &app.browse, viewport_rows);
+            let (title, title_border_style, browse_lines) = match app.results_view {
+                ResultsView::Browse => {
+                    let (t, s) = browse_panel_title(app);
+                    (
+                        t,
+                        s,
+                        render_browse_lines(report, &app.browse, viewport_rows),
+                    )
+                }
+                ResultsView::LargestFolders => (
+                    format!(
+                        " Largest Folders ({}) — nested totals ",
+                        app.largest_folder_indices.len()
+                    ),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                    render_largest_folders_lines(
+                        report,
+                        &app.largest_folder_indices,
+                        app.largest_selected,
+                        viewport_rows,
+                    ),
+                ),
+            };
             let (footer, footer_style) = if app.browse.search_active {
                 (
                     "Search: type filter | Bksp del | Enter apply | Esc clear",
@@ -986,7 +1697,7 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
                 )
             } else {
                 (
-                    "↑/↓ move | Enter open | Bksp up | / search | c clear | s/1-4 sort | q quit",
+                    "↑/↓ move | Enter open | f largest | / search | s/1-4 sort | d dash | q quit",
                     Style::default().fg(Color::DarkGray),
                 )
             };
@@ -1002,43 +1713,66 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
                 footer_style,
             )
         }
-        TuiScanState::Cancelled => (
-            "CANCELLED",
-            vec![Line::from(Span::styled(
-                "Scan cancelled by user.",
+        TuiScanState::Cancelled => {
+            let (label, summary) = if let Some(ref partial) = app.partial_progress {
+                (
+                    "CANCELLED / PARTIAL",
+                    format_progress_lines(
+                        partial,
+                        "Scan cancelled by user — partial counts only (not a complete report).",
+                    ),
+                )
+            } else {
+                (
+                    "CANCELLED",
+                    vec![Line::from(Span::styled(
+                        "Scan cancelled by user.",
+                        Style::default().fg(Color::Magenta),
+                    ))],
+                )
+            };
+            (
+                label,
+                summary,
+                " Entries ".to_string(),
                 Style::default().fg(Color::Magenta),
-            ))],
-            " Entries ".to_string(),
-            Style::default().fg(Color::Magenta),
-            vec![Line::from(Span::styled(
-                "  (scan cancelled)",
+                vec![Line::from(Span::styled(
+                    "  (scan cancelled; no complete report produced)",
+                    Style::default().fg(Color::DarkGray),
+                ))],
+                vec![Line::from("No report produced.")],
                 Style::default().fg(Color::DarkGray),
-            ))],
-            vec![Line::from("No report produced.")],
-            Style::default().fg(Color::DarkGray),
-            "Press q, Esc, or Ctrl+C to exit.",
-            Style::default().fg(Color::DarkGray),
-        ),
-        TuiScanState::FatalError(err) => (
-            "FATAL ERROR",
-            vec![Line::from(Span::styled(
-                "Scan failed with a fatal error.",
+                "Press q, Esc, or Ctrl+C to exit.",
+                Style::default().fg(Color::DarkGray),
+            )
+        }
+        TuiScanState::FatalError(err) => {
+            let summary = if let Some(ref partial) = app.partial_progress {
+                format_progress_lines(partial, "Scan failed with a fatal error (partial counts).")
+            } else {
+                vec![Line::from(Span::styled(
+                    "Scan failed with a fatal error.",
+                    Style::default().fg(Color::Red),
+                ))]
+            };
+            (
+                "FATAL ERROR",
+                summary,
+                " Entries ".to_string(),
                 Style::default().fg(Color::Red),
-            ))],
-            " Entries ".to_string(),
-            Style::default().fg(Color::Red),
-            vec![Line::from(Span::styled(
-                "  (no report available)",
+                vec![Line::from(Span::styled(
+                    "  (no report available)",
+                    Style::default().fg(Color::DarkGray),
+                ))],
+                vec![Line::from(vec![
+                    Span::styled("Error: ", Style::default().fg(Color::Red)),
+                    Span::raw(escape_for_terminal(err)),
+                ])],
+                Style::default().fg(Color::Red),
+                "Press q, Esc, or Ctrl+C to exit.",
                 Style::default().fg(Color::DarkGray),
-            ))],
-            vec![Line::from(vec![
-                Span::styled("Error: ", Style::default().fg(Color::Red)),
-                Span::raw(escape_for_terminal(err)),
-            ])],
-            Style::default().fg(Color::Red),
-            "Press q, Esc, or Ctrl+C to exit.",
-            Style::default().fg(Color::DarkGray),
-        ),
+            )
+        }
     };
 
     let st_style = status_style(status_label);
@@ -1234,21 +1968,184 @@ where
     run_tui_loop(root, terminal, &mut worker, &rx, poll_event)
 }
 
-/// Run the read-only TUI for `root`, returning exit code `0` (complete/cancelled) or `2` (incomplete).
-pub fn run_tui(root: &Path) -> Result<ExitCode, TuiRunError> {
+/// Run the interactive TUI starting on the Dashboard (never auto-scanning).
+pub fn run_tui_interactive_with_backend<B, F>(
+    initial_path: Option<&Path>,
+    terminal: &mut Terminal<B>,
+    mut poll_event: F,
+) -> Result<ExitCode, TuiRunError>
+where
+    B: Backend,
+    B::Error: Display,
+    F: FnMut(Duration) -> io::Result<Option<Event>>,
+{
+    let mut app = TuiApp::dashboard(initial_path);
+    let mut worker: Option<WorkerGuard> = None;
+    let mut outcome_rx: Option<mpsc::Receiver<ScanOutcome>> = None;
+    let mut fatal_err: Option<ScanError> = None;
+
+    loop {
+        if matches!(app.state, TuiScanState::Scanning)
+            && let (Some(w), Some(rx)) = (worker.as_mut(), outcome_rx.as_ref())
+        {
+            if let Some(progress) = w.take_latest_progress() {
+                app.live_progress = Some(progress);
+            }
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    w.cancel();
+                    w.join();
+                    outcome_rx = None;
+                    worker = None;
+                    fatal_err = app.apply_scan_outcome(outcome);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    w.cancel();
+                    w.join();
+                    let partial = w.take_latest_progress();
+                    outcome_rx = None;
+                    worker = None;
+                    app.partial_progress = partial;
+                    let err = ScanError::Io {
+                        path: PathBuf::from(&app.root),
+                        message: "scan worker terminated unexpectedly".to_string(),
+                    };
+                    fatal_err = app.apply_worker_result(Err(err));
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        terminal
+            .draw(|frame| render_tui(frame, &app))
+            .map_err(|err| TuiRunError::Terminal(io::Error::other(err.to_string())))?;
+
+        if let Some(Event::Key(key)) =
+            poll_event(Duration::from_millis(50)).map_err(TuiRunError::Terminal)?
+            && key.kind == KeyEventKind::Press
+        {
+            let ctrl_c =
+                key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+            if ctrl_c {
+                if let (Some(mut w), Some(rx)) = (worker.take(), outcome_rx.take()) {
+                    w.cancel();
+                    w.join();
+                    match rx.try_recv() {
+                        Ok(outcome) => {
+                            fatal_err = app.apply_scan_outcome(outcome);
+                        }
+                        Err(TryRecvError::Disconnected) => {
+                            app.partial_progress = w.take_latest_progress();
+                            let err = ScanError::Io {
+                                path: PathBuf::from(&app.root),
+                                message: "scan worker terminated unexpectedly".to_string(),
+                            };
+                            fatal_err = app.apply_worker_result(Err(err));
+                        }
+                        Err(TryRecvError::Empty) => {
+                            app.partial_progress = w.take_latest_progress();
+                            app.state = TuiScanState::Cancelled;
+                        }
+                    }
+                    let _ = terminal.draw(|frame| render_tui(frame, &app));
+                }
+                break;
+            }
+
+            match &app.state {
+                TuiScanState::Dashboard { editing_path, .. } => {
+                    if !*editing_path && matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
+                        break;
+                    }
+                    app.handle_dashboard_key(key);
+                }
+                TuiScanState::Confirm { .. } => {
+                    if key.code == KeyCode::Char('q') {
+                        break;
+                    }
+                    if let Some(root) = app.handle_confirm_key(key) {
+                        let (w, rx) = WorkerGuard::spawn_with_progress(&root)
+                            .map_err(TuiRunError::Terminal)?;
+                        worker = Some(w);
+                        outcome_rx = Some(rx);
+                    }
+                }
+                TuiScanState::Scanning => {
+                    if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
+                        if let (Some(mut w), Some(rx)) = (worker.take(), outcome_rx.take()) {
+                            w.cancel();
+                            w.join();
+                            match rx.try_recv() {
+                                Ok(outcome) => {
+                                    fatal_err = app.apply_scan_outcome(outcome);
+                                }
+                                Err(TryRecvError::Disconnected) => {
+                                    app.partial_progress = w.take_latest_progress();
+                                    let err = ScanError::Io {
+                                        path: PathBuf::from(&app.root),
+                                        message: "scan worker terminated unexpectedly".to_string(),
+                                    };
+                                    fatal_err = app.apply_worker_result(Err(err));
+                                }
+                                Err(TryRecvError::Empty) => {
+                                    app.partial_progress = w.take_latest_progress();
+                                    app.state = TuiScanState::Cancelled;
+                                }
+                            }
+                            let _ = terminal.draw(|frame| render_tui(frame, &app));
+                        }
+                        break;
+                    }
+                }
+                _ => {
+                    if app.browse.search_active {
+                        app.handle_browse_key(key);
+                    } else if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
+                        break;
+                    } else {
+                        app.handle_browse_key(key);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(mut w) = worker.take() {
+        w.cancel();
+        w.join();
+    }
+
+    if let Some(err) = fatal_err {
+        return Err(TuiRunError::Scan(err));
+    }
+
+    if app.is_incomplete() {
+        Ok(ExitCode::from(2))
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+/// Run the interactive Dashboard-first TUI.
+pub fn run_tui_interactive(initial_path: Option<&Path>) -> Result<ExitCode, TuiRunError> {
     install_panic_hook();
     let _guard = TerminalGuard::enter().map_err(TuiRunError::Terminal)?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal: Terminal<CrosstermBackend<Stdout>> =
         Terminal::new(backend).map_err(TuiRunError::Terminal)?;
 
-    run_tui_with_backend(root, &mut terminal, |timeout| {
+    run_tui_interactive_with_backend(initial_path, &mut terminal, |timeout| {
         if event::poll(timeout)? {
             Ok(Some(event::read()?))
         } else {
             Ok(None)
         }
     })
+}
+
+/// Run the read-only TUI for `root` starting on the Dashboard with `root` prefilled.
+pub fn run_tui(root: &Path) -> Result<ExitCode, TuiRunError> {
+    run_tui_interactive(Some(root))
 }
 
 /// Errors that can occur when launching or running the TUI.
@@ -1279,6 +2176,7 @@ mod tests {
         let guard = WorkerGuard {
             cancel: Arc::clone(&cancel),
             handle: Some(handle),
+            latest_progress: Arc::new(Mutex::new(None)),
         };
         drop(guard);
 
@@ -1337,6 +2235,7 @@ mod tests {
         WorkerGuard {
             cancel,
             handle: Some(handle),
+            latest_progress: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1433,6 +2332,7 @@ mod tests {
         let mut worker = WorkerGuard {
             cancel,
             handle: Some(handle),
+            latest_progress: Arc::new(Mutex::new(None)),
         };
         let mut terminal =
             Terminal::new(ratatui::backend::TestBackend::new(100, 30)).expect("terminal");
