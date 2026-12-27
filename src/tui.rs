@@ -23,11 +23,128 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 
 use crate::explain::{EvidenceLevel, explain_folder};
-use crate::report::escape_for_terminal;
+use crate::report::{
+    FolderChangeKind, FolderDiff, ReportDiff, compare_reports, escape_for_terminal,
+    read_report_file,
+};
 use crate::scanner::{
     FolderSummary, ScanError, ScanOutcome, ScanProgress, ScanReport, scan_dir_cancellable,
     scan_dir_with_progress, validate_scan_root,
 };
+
+/// Active report-path field on the comparison input screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareField {
+    Baseline,
+    Current,
+}
+
+/// Filter applied to folder diffs in the comparison results view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareFilter {
+    /// Hide `Unchanged` folders (default).
+    ChangesOnly,
+    /// Show only folders with known positive deltas (`is_growing()`).
+    Growing,
+    /// Show only folders with known negative deltas (`is_shrinking()`).
+    Shrinking,
+    /// Show only `NotObservedInBaseline` / `NotObservedInCurrent` folders.
+    Uncertain,
+    /// Show all folders including `Unchanged`.
+    All,
+}
+
+impl CompareFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ChangesOnly => "Changes only",
+            Self::Growing => "Growing",
+            Self::Shrinking => "Shrinking",
+            Self::Uncertain => "Uncertain",
+            Self::All => "All",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::ChangesOnly => Self::Growing,
+            Self::Growing => Self::Shrinking,
+            Self::Shrinking => Self::Uncertain,
+            Self::Uncertain => Self::All,
+            Self::All => Self::ChangesOnly,
+        }
+    }
+}
+
+/// In-memory state for comparing two saved JSON reports without scanning.
+#[derive(Debug, Clone)]
+pub struct CompareState {
+    pub baseline_input: String,
+    pub current_input: String,
+    pub active_field: CompareField,
+    pub editing: bool,
+    pub error: Option<String>,
+    pub diff: Option<ReportDiff>,
+    pub filter: CompareFilter,
+    /// Indices into `diff.folder_diffs` matching `filter` (zero `PathBuf` cloning).
+    pub visible_indices: Vec<usize>,
+    pub selected: usize,
+}
+
+impl Default for CompareState {
+    fn default() -> Self {
+        Self {
+            baseline_input: String::new(),
+            current_input: String::new(),
+            active_field: CompareField::Baseline,
+            editing: true,
+            error: None,
+            diff: None,
+            filter: CompareFilter::ChangesOnly,
+            visible_indices: Vec::new(),
+            selected: 0,
+        }
+    }
+}
+
+impl CompareState {
+    /// Recompute `visible_indices` from `diff.folder_diffs` using `self.filter`.
+    pub fn rebuild_visible(&mut self) {
+        self.visible_indices.clear();
+        let Some(folders) = self.diff.as_ref().and_then(|d| d.folder_diffs.as_ref()) else {
+            self.selected = 0;
+            return;
+        };
+        for (idx, f) in folders.iter().enumerate() {
+            let matches = match self.filter {
+                CompareFilter::ChangesOnly => f.kind != FolderChangeKind::Unchanged,
+                CompareFilter::Growing => f.is_growing(),
+                CompareFilter::Shrinking => f.is_shrinking(),
+                CompareFilter::Uncertain => matches!(
+                    f.kind,
+                    FolderChangeKind::NotObservedInBaseline
+                        | FolderChangeKind::NotObservedInCurrent
+                ),
+                CompareFilter::All => true,
+            };
+            if matches {
+                self.visible_indices.push(idx);
+            }
+        }
+        if self.visible_indices.is_empty() {
+            self.selected = 0;
+        } else if self.selected >= self.visible_indices.len() {
+            self.selected = self.visible_indices.len() - 1;
+        }
+    }
+
+    pub fn active_input_mut(&mut self) -> &mut String {
+        match self.active_field {
+            CompareField::Baseline => &mut self.baseline_input,
+            CompareField::Current => &mut self.current_input,
+        }
+    }
+}
 
 /// Active sub-view within a finished Results screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,6 +412,10 @@ pub enum TuiScanState {
     Confirm {
         root: PathBuf,
     },
+    /// Path-entry screen for comparing two saved JSON reports (no scanning).
+    CompareInput,
+    /// Results screen displaying a `ReportDiff` loaded from saved reports.
+    CompareResults,
     Scanning,
     Completed(ScanReport),
     Incomplete(ScanReport),
@@ -320,6 +441,8 @@ pub struct TuiApp {
     pub live_progress: Option<ScanProgress>,
     /// Partial progress snapshot retained when a scan is cancelled or fails.
     pub partial_progress: Option<ScanProgress>,
+    /// Saved-report comparison state (`CompareInput` / `CompareResults`).
+    pub compare: CompareState,
 }
 
 impl TuiApp {
@@ -344,6 +467,7 @@ impl TuiApp {
             largest_selected: 0,
             live_progress: None,
             partial_progress: None,
+            compare: CompareState::default(),
         }
     }
 
@@ -366,6 +490,7 @@ impl TuiApp {
             largest_selected: 0,
             live_progress: None,
             partial_progress: None,
+            compare: CompareState::default(),
         }
     }
 
@@ -380,6 +505,7 @@ impl TuiApp {
             largest_selected: 0,
             live_progress: None,
             partial_progress: None,
+            compare: CompareState::default(),
         }
     }
 
@@ -394,6 +520,7 @@ impl TuiApp {
             largest_selected: 0,
             live_progress: None,
             partial_progress: None,
+            compare: CompareState::default(),
         }
     }
 
@@ -408,10 +535,152 @@ impl TuiApp {
             largest_selected: 0,
             live_progress: None,
             partial_progress: None,
+            compare: CompareState::default(),
         }
     }
 
-    /// Return from Results back to the Dashboard without starting a scan.
+    /// Open the saved-report comparison input screen without starting a scan.
+    pub fn open_compare(&mut self) {
+        self.compare.error = None;
+        self.compare.editing = true;
+        self.state = TuiScanState::CompareInput;
+    }
+
+    /// Load both saved JSON reports via [`read_report_file`] and compare them
+    /// via [`compare_reports`]. Never triggers a filesystem scan.
+    pub fn load_comparison(&mut self) -> bool {
+        self.compare.diff = None;
+        self.compare.visible_indices.clear();
+        self.compare.selected = 0;
+        if self.compare.baseline_input.is_empty() || self.compare.current_input.is_empty() {
+            self.compare.error =
+                Some("Please enter paths for both baseline and current reports.".to_string());
+            self.compare.editing = true;
+            return false;
+        }
+        let baseline = match read_report_file(Path::new(&self.compare.baseline_input)) {
+            Ok(r) => r,
+            Err(err) => {
+                self.compare.error = Some(format!("Baseline report error: {err}"));
+                self.compare.editing = false;
+                return false;
+            }
+        };
+        let current = match read_report_file(Path::new(&self.compare.current_input)) {
+            Ok(r) => r,
+            Err(err) => {
+                self.compare.error = Some(format!("Current report error: {err}"));
+                self.compare.editing = false;
+                return false;
+            }
+        };
+        match compare_reports(&baseline, &current) {
+            Ok(diff) => {
+                self.compare.error = None;
+                self.compare.editing = false;
+                self.compare.filter = CompareFilter::ChangesOnly;
+                self.compare.selected = 0;
+                self.compare.diff = Some(diff);
+                self.compare.rebuild_visible();
+                self.state = TuiScanState::CompareResults;
+                true
+            }
+            Err(err) => {
+                self.compare.error = Some(format!("Comparison error: {err}"));
+                self.compare.editing = false;
+                false
+            }
+        }
+    }
+
+    /// Handle a key press on the `CompareInput` screen.
+    pub fn handle_compare_input_key(&mut self, key: KeyEvent) {
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
+        if self.compare.editing {
+            match key.code {
+                KeyCode::Esc => {
+                    self.compare.editing = false;
+                }
+                KeyCode::Tab | KeyCode::Down | KeyCode::Up => {
+                    self.compare.active_field = match self.compare.active_field {
+                        CompareField::Baseline => CompareField::Current,
+                        CompareField::Current => CompareField::Baseline,
+                    };
+                }
+                KeyCode::Enter => {
+                    self.load_comparison();
+                }
+                KeyCode::Backspace => {
+                    self.compare.active_input_mut().pop();
+                    self.compare.error = None;
+                }
+                KeyCode::Char(ch)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    self.compare.active_input_mut().push(ch);
+                    self.compare.error = None;
+                }
+                _ => {}
+            }
+        } else {
+            match key.code {
+                KeyCode::Tab | KeyCode::Down | KeyCode::Up => {
+                    self.compare.active_field = match self.compare.active_field {
+                        CompareField::Baseline => CompareField::Current,
+                        CompareField::Current => CompareField::Baseline,
+                    };
+                }
+                KeyCode::Char('e') | KeyCode::Char('/') => {
+                    self.compare.editing = true;
+                    self.compare.error = None;
+                }
+                KeyCode::Enter => {
+                    self.load_comparison();
+                }
+                KeyCode::Char('d') | KeyCode::Esc => {
+                    self.return_to_dashboard();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Handle a key press on the `CompareResults` screen.
+    pub fn handle_compare_results_key(&mut self, key: KeyEvent) {
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                if self.compare.selected > 0 {
+                    self.compare.selected -= 1;
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.compare.selected + 1 < self.compare.visible_indices.len() {
+                    self.compare.selected += 1;
+                }
+            }
+            KeyCode::Char('f') => {
+                self.compare.filter = self.compare.filter.next();
+                self.compare.rebuild_visible();
+            }
+            KeyCode::Char('e') => {
+                self.compare.editing = true;
+                self.compare.error = None;
+                self.state = TuiScanState::CompareInput;
+            }
+            KeyCode::Char('d') => {
+                self.return_to_dashboard();
+            }
+            _ => {}
+        }
+    }
+
+    /// Return from Results or Compare back to the Dashboard without starting a scan.
     pub fn return_to_dashboard(&mut self) {
         let input = self.root.clone();
         self.browse = BrowseState::default();
@@ -420,6 +689,7 @@ impl TuiApp {
         self.largest_selected = 0;
         self.live_progress = None;
         self.partial_progress = None;
+        self.compare = CompareState::default();
         self.state = TuiScanState::Dashboard {
             input,
             editing_path: false,
@@ -462,6 +732,8 @@ impl TuiApp {
             TuiScanState::Completed(report) | TuiScanState::Incomplete(report) => Some(report),
             TuiScanState::Dashboard { .. }
             | TuiScanState::Confirm { .. }
+            | TuiScanState::CompareInput
+            | TuiScanState::CompareResults
             | TuiScanState::Scanning
             | TuiScanState::Cancelled
             | TuiScanState::FatalError(_) => None,
@@ -618,6 +890,9 @@ impl TuiApp {
                         editing_path: true,
                         validation_error: None,
                     };
+                }
+                KeyCode::Char('c') => {
+                    self.open_compare();
                 }
                 _ => {}
             }
@@ -1033,6 +1308,9 @@ fn status_style(label: &str) -> Style {
         "CONFIRM" => Style::default()
             .fg(Color::Yellow)
             .add_modifier(Modifier::BOLD),
+        "COMPARE INPUT" | "COMPARE" => Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
         "COMPLETE" => Style::default()
             .fg(Color::Green)
             .add_modifier(Modifier::BOLD),
@@ -1091,6 +1369,151 @@ fn format_progress_lines(progress: &ScanProgress, header_line: &str) -> Vec<Line
         lines.push(Line::from(Span::styled(
             "WARNING: one or more live progress counters saturated at u64::MAX.",
             Style::default().fg(Color::Yellow),
+        )));
+    }
+    lines
+}
+
+fn fmt_signed_i128(delta: i128) -> String {
+    if delta > 0 {
+        format!("+{delta}")
+    } else {
+        delta.to_string()
+    }
+}
+
+fn render_compare_folder_lines(
+    folders: &[FolderDiff],
+    compare: &CompareState,
+    viewport_rows: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from(Span::styled(
+        "Folder totals are nested; do not add rows together.",
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    ))];
+    if compare.visible_indices.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (no folders match current filter)",
+            Style::default().fg(Color::DarkGray),
+        )));
+        return lines;
+    }
+    let max_rows = viewport_rows.saturating_sub(1).max(1);
+    let total = compare.visible_indices.len();
+    let scroll_start = if compare.selected >= max_rows {
+        (compare.selected + 1).saturating_sub(max_rows)
+    } else {
+        0
+    };
+    let scroll_end = (scroll_start + max_rows).min(total);
+    let selected_row_style = Style::default()
+        .bg(Color::DarkGray)
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD);
+
+    for (offset, &folder_idx) in compare.visible_indices[scroll_start..scroll_end]
+        .iter()
+        .enumerate()
+    {
+        let idx = scroll_start + offset;
+        let is_selected = idx == compare.selected;
+        let marker = if is_selected { ">" } else { " " };
+        let f = &folders[folder_idx];
+        let display_path = if f.path.is_empty() {
+            "/".to_string()
+        } else {
+            escape_for_terminal(&f.path)
+        };
+        let (label, label_style) = match f.kind {
+            FolderChangeKind::Added => ("Added", Style::default().fg(Color::Green)),
+            FolderChangeKind::Removed => ("Removed", Style::default().fg(Color::Red)),
+            FolderChangeKind::NotObservedInBaseline => (
+                "NOT OBSERVED IN BASELINE",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            FolderChangeKind::NotObservedInCurrent => (
+                "NOT OBSERVED",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            FolderChangeKind::Changed => ("Changed", Style::default().fg(Color::Cyan)),
+            FolderChangeKind::Unchanged => ("Unchanged", Style::default().fg(Color::DarkGray)),
+        };
+        let inc_tag = if f.baseline_incomplete == Some(true) || f.current_incomplete == Some(true) {
+            " [INCOMPLETE]"
+        } else {
+            ""
+        };
+        let body = match f.kind {
+            FolderChangeKind::NotObservedInBaseline => format!(
+                ": delta unknown (cur alloc {} B, log {} B, files {}){inc_tag}",
+                f.current_allocated_bytes.unwrap_or(0),
+                f.current_logical_bytes.unwrap_or(0),
+                f.current_file_count.unwrap_or(0),
+            ),
+            FolderChangeKind::NotObservedInCurrent => format!(
+                ": delta unknown (base alloc {} B, log {} B, files {}){inc_tag}",
+                f.baseline_allocated_bytes.unwrap_or(0),
+                f.baseline_logical_bytes.unwrap_or(0),
+                f.baseline_file_count.unwrap_or(0),
+            ),
+            _ => format!(
+                ": alloc {} B | log {} B | files {}{inc_tag}",
+                fmt_signed_i128(f.allocated_bytes_delta.unwrap_or(0)),
+                fmt_signed_i128(f.logical_bytes_delta.unwrap_or(0)),
+                fmt_signed_i128(f.file_count_delta.unwrap_or(0)),
+            ),
+        };
+        let mut spans = vec![
+            Span::raw(format!("{marker} ")),
+            Span::styled(format!("[{label}]"), label_style),
+            Span::raw(format!(" {display_path}{body}")),
+        ];
+        if is_selected {
+            for span in &mut spans {
+                span.style = span.style.patch(selected_row_style);
+            }
+            lines.push(Line::from(spans).style(selected_row_style));
+        } else {
+            lines.push(Line::from(spans));
+        }
+    }
+    lines
+}
+
+fn render_compare_details(diff: &ReportDiff) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from(format!(
+        "Added files: {} | Removed files: {}",
+        diff.added_files.len(),
+        diff.removed_files.len()
+    ))];
+    for path in diff.added_files.iter().take(2) {
+        lines.push(Line::from(vec![
+            Span::styled("  [+] ", Style::default().fg(Color::Green)),
+            Span::raw(escape_for_terminal(path)),
+        ]));
+    }
+    if diff.added_files.len() > 2 {
+        lines.push(Line::from(Span::styled(
+            format!("  ... (+{} more added)", diff.added_files.len() - 2),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    for path in diff.removed_files.iter().take(2) {
+        lines.push(Line::from(vec![
+            Span::styled("  [-] ", Style::default().fg(Color::Red)),
+            Span::raw(escape_for_terminal(path)),
+        ]));
+    }
+    if diff.removed_files.len() > 2 {
+        lines.push(Line::from(Span::styled(
+            format!("  ... (+{} more removed)", diff.removed_files.len() - 2),
+            Style::default().fg(Color::DarkGray),
         )));
     }
     lines
@@ -1474,6 +1897,8 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
     let area = frame.area();
     let (header_h, summary_h, details_h, footer_h) = if area.height < 24 {
         (3, 5, 3, 3)
+    } else if matches!(app.state, TuiScanState::CompareResults) {
+        (4, 7, 9, 3)
     } else if matches!(
         app.state,
         TuiScanState::Completed(_) | TuiScanState::Incomplete(_)
@@ -1540,7 +1965,7 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
             let footer = if *editing_path {
                 "Type path | Bksp delete | Enter validate | Esc stop editing | Ctrl+C quit"
             } else {
-                "Enter validate & confirm | e or / edit path | q/Esc/Ctrl+C quit"
+                "Enter start | e edit | c compare reports | q/Esc/Ctrl+C quit"
             };
             (
                 "DASHBOARD",
@@ -1589,6 +2014,157 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
                 Style::default().fg(Color::Yellow),
                 "Enter/y start scan | Esc/b/n back to Dashboard | Ctrl+C quit",
                 Style::default().fg(Color::Yellow),
+            )
+        }
+        TuiScanState::CompareInput => {
+            let base_cursor =
+                if app.compare.editing && app.compare.active_field == CompareField::Baseline {
+                    "_"
+                } else {
+                    ""
+                };
+            let cur_cursor =
+                if app.compare.editing && app.compare.active_field == CompareField::Current {
+                    "_"
+                } else {
+                    ""
+                };
+            let base_mark = if app.compare.active_field == CompareField::Baseline {
+                ">"
+            } else {
+                " "
+            };
+            let cur_mark = if app.compare.active_field == CompareField::Current {
+                ">"
+            } else {
+                " "
+            };
+            let mut summary = vec![
+                Line::from(Span::styled(
+                    "Compare two saved JSON reports (no filesystem scan).",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(format!(
+                    "{base_mark} Baseline: {}{base_cursor}",
+                    escape_for_terminal(&app.compare.baseline_input)
+                )),
+                Line::from(format!(
+                    "{cur_mark} Current:  {}{cur_cursor}",
+                    escape_for_terminal(&app.compare.current_input)
+                )),
+            ];
+            if let Some(ref err) = app.compare.error {
+                summary.push(Line::from(vec![
+                    Span::styled("Error: ", Style::default().fg(Color::Red)),
+                    Span::raw(escape_for_terminal(err)),
+                ]));
+            }
+            let info = vec![
+                Line::from("• Uses existing safe report loader (O_NOFOLLOW, 64 MiB limit)."),
+                Line::from("• Never triggers a filesystem scan or modifies files."),
+                Line::from("• Folder comparison requires schema v2 for both reports."),
+            ];
+            let footer = if app.compare.editing {
+                "Type path | Tab switch | Bksp del | Enter compare | Esc stop edit | Ctrl+C quit"
+            } else {
+                "Tab switch | e edit | Enter compare | d/Esc dash | q/Ctrl+C quit"
+            };
+            (
+                "COMPARE INPUT",
+                summary,
+                " Report Comparison ".to_string(),
+                Style::default().fg(Color::Cyan),
+                info,
+                vec![Line::from(
+                    "Ready — press Enter to load and compare reports.",
+                )],
+                Style::default().fg(Color::DarkGray),
+                footer,
+                if app.compare.editing {
+                    Style::default().fg(Color::Yellow)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                },
+            )
+        }
+        TuiScanState::CompareResults => {
+            let Some(ref diff) = app.compare.diff else {
+                return;
+            };
+            let inc = diff.baseline_incomplete || diff.current_incomplete;
+            let mut summary = vec![
+                Line::from(format!(
+                    "Files: {} -> {} ({})",
+                    diff.baseline_file_count,
+                    diff.current_file_count,
+                    fmt_signed_i128(diff.file_count_delta)
+                )),
+                Line::from(vec![
+                    Span::raw("Logical size change (est.): "),
+                    Span::styled(
+                        format!("{} B", fmt_signed_i128(diff.logical_bytes_delta)),
+                        Style::default().fg(Color::Cyan),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::raw("Allocated size change (est.): "),
+                    Span::styled(
+                        format!("{} B", fmt_signed_i128(diff.allocated_bytes_delta)),
+                        Style::default().fg(Color::Green),
+                    ),
+                ]),
+                Line::from(format!(
+                    "Incomplete: baseline={}, current={}",
+                    diff.baseline_incomplete, diff.current_incomplete
+                )),
+            ];
+            if inc {
+                summary.push(Line::from(Span::styled(
+                    "WARNING: COMPARISON INVOLVES INCOMPLETE SCAN(S) — observed only.",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
+            let viewport_rows = chunks[2].height.saturating_sub(2) as usize;
+            let (title, folder_lines) = match &diff.folder_diffs {
+                None => (
+                    " Folder Comparison (unavailable) ".to_string(),
+                    vec![Line::from(Span::styled(
+                        "Folder comparison unavailable (requires schema v2 reports for both baseline and current).",
+                        Style::default().fg(Color::Yellow),
+                    ))],
+                ),
+                Some(folders) => (
+                    format!(
+                        " Folders | Filter: {} ({}) ",
+                        app.compare.filter.label(),
+                        app.compare.visible_indices.len()
+                    ),
+                    render_compare_folder_lines(folders, &app.compare, viewport_rows),
+                ),
+            };
+            let details = render_compare_details(diff);
+            (
+                "COMPARE",
+                summary,
+                title,
+                if inc {
+                    Style::default().fg(Color::Yellow)
+                } else {
+                    Style::default().fg(Color::Cyan)
+                },
+                folder_lines,
+                details,
+                if inc {
+                    Style::default().fg(Color::Yellow)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                },
+                "↑/↓ move | f filter | e edit paths | d dashboard | q/Esc/Ctrl+C quit",
+                Style::default().fg(Color::DarkGray),
             )
         }
         TuiScanState::Scanning => {
@@ -1846,11 +2422,16 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
     );
     frame.render_widget(browse_widget, chunks[2]);
 
+    let details_title = if matches!(app.state, TuiScanState::CompareResults) {
+        " Comparison Details "
+    } else {
+        " Skipped Entries & Errors "
+    };
     let details_widget = Paragraph::new(details_lines)
         .block(
             Block::default()
                 .title(Span::styled(
-                    " Skipped Entries & Errors ",
+                    details_title,
                     Style::default().add_modifier(Modifier::BOLD),
                 ))
                 .borders(Borders::ALL)
@@ -2090,6 +2671,18 @@ where
                         worker = Some(w);
                         outcome_rx = Some(rx);
                     }
+                }
+                TuiScanState::CompareInput => {
+                    if !app.compare.editing && key.code == KeyCode::Char('q') {
+                        break;
+                    }
+                    app.handle_compare_input_key(key);
+                }
+                TuiScanState::CompareResults => {
+                    if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
+                        break;
+                    }
+                    app.handle_compare_results_key(key);
                 }
                 TuiScanState::Scanning => {
                     if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {

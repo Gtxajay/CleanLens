@@ -1236,6 +1236,7 @@ fn m10_5a_live_progress_partial_cancelled_and_fatal_rendering() {
         .expect("draw live progress");
     let text = buffer_text(&terminal);
     assert!(text.contains("Files found so far (pre-dedup): 42"));
+    assert!(text.contains("Skipped Entries & Errors"));
     assert!(text.contains("Logical bytes found so far (est.): 1234 B"));
     assert!(text.contains("Allocated bytes found so far (est.): 8192 B"));
     assert!(text.contains("Skipped symlinks: 3 | Skipped mounts: 1 | Errors: 2"));
@@ -1257,6 +1258,7 @@ fn m10_5a_live_progress_partial_cancelled_and_fatal_rendering() {
     let text = buffer_text(&terminal);
     assert!(text.contains("Status: CANCELLED / PARTIAL"));
     assert!(text.contains("Files found so far (pre-dedup): 42"));
+    assert!(text.contains("Skipped Entries & Errors"));
 
     // Fatal error with partial progress.
     let failed_partial = ScanProgress {
@@ -1277,6 +1279,7 @@ fn m10_5a_live_progress_partial_cancelled_and_fatal_rendering() {
     let text = buffer_text(&terminal);
     assert!(text.contains("Status: FATAL ERROR"));
     assert!(text.contains("Files found so far (pre-dedup): 42"));
+    assert!(text.contains("Skipped Entries & Errors"));
 }
 
 #[test]
@@ -1296,6 +1299,7 @@ fn m10_5a_narrow_terminals_render_new_states_without_panic() {
             largest_selected: 0,
             live_progress: None,
             partial_progress: None,
+            compare: Default::default(),
         },
         TuiApp::scanning(Path::new("/tmp/scan")),
         TuiApp::cancelled(Path::new("/tmp/cancel")),
@@ -1671,4 +1675,579 @@ fn m10_5p_tab_toggles_non_empty_largest_folders_and_d_cleans_up() {
     assert!(app.browse.entries.is_empty());
     assert!(app.live_progress.is_none());
     assert!(app.partial_progress.is_none());
+}
+
+fn write_v2_report_json(
+    path: &Path,
+    root: &str,
+    incomplete: bool,
+    folders: &[(&str, u64, u64, u64, bool)],
+    files: &[(&str, u64, u64)],
+) {
+    let total_bytes: u64 = files.iter().map(|(_, l, _)| *l).sum();
+    let allocated_bytes: u64 = files.iter().map(|(_, _, a)| *a).sum();
+    let files_json: Vec<String> = files.iter().map(|(p, _, _)| format!("\"{p}\"")).collect();
+    let sizes_json: Vec<String> = files
+        .iter()
+        .map(|(_, l, a)| format!("{{\"logical_bytes\":{l},\"allocated_bytes\":{a}}}"))
+        .collect();
+    let folders_json: Vec<String> = folders
+        .iter()
+        .map(|(p, fc, l, a, inc)| {
+            format!(
+                "{{\"path\":\"{p}\",\"file_count\":{fc},\"logical_bytes\":{l},\"allocated_bytes\":{a},\"incomplete\":{inc}}}"
+            )
+        })
+        .collect();
+    let errors_json = if incomplete {
+        "[{\"path\":\"err\",\"message\":\"denied\"}]"
+    } else {
+        "[]"
+    };
+    let json = format!(
+        r#"{{
+  "schema_version": 2,
+  "root": "{root}",
+  "incomplete": {incomplete},
+  "file_count": {},
+  "total_bytes": {total_bytes},
+  "allocated_bytes": {allocated_bytes},
+  "deduplicated_hard_links": 0,
+  "largest_files": [],
+  "files": [{}],
+  "file_sizes": [{}],
+  "folders": [{}],
+  "skipped_symlinks": [],
+  "skipped_mount_points": [],
+  "errors": {errors_json}
+}}"#,
+        files.len(),
+        files_json.join(","),
+        sizes_json.join(","),
+        folders_json.join(",")
+    );
+    std::fs::write(path, json).expect("write v2 report json");
+}
+
+fn write_v1_report_json(path: &Path, root: &str, files: &[&str]) {
+    let files_json: Vec<String> = files.iter().map(|p| format!("\"{p}\"")).collect();
+    let json = format!(
+        r#"{{
+  "schema_version": 1,
+  "root": "{root}",
+  "incomplete": false,
+  "file_count": {},
+  "total_bytes": 100,
+  "allocated_bytes": 4096,
+  "deduplicated_hard_links": 0,
+  "largest_files": [],
+  "files": [{}],
+  "skipped_symlinks": [],
+  "skipped_mount_points": [],
+  "errors": []
+}}"#,
+        files.len(),
+        files_json.join(",")
+    );
+    std::fs::write(path, json).expect("write v1 report json");
+}
+
+#[test]
+fn m10_6_dashboard_c_opens_compare_and_d_cleans_up() {
+    use cleanlens::tui::TuiScanState;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut app = TuiApp::dashboard(Some(Path::new("/tmp/root")));
+    app.handle_dashboard_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    assert!(matches!(app.state, TuiScanState::CompareInput));
+    assert!(app.report().is_none());
+
+    app.compare.baseline_input = "/tmp/a.json".to_string();
+    app.compare.current_input = "/tmp/b.json".to_string();
+    app.compare.editing = false;
+    app.handle_compare_input_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(matches!(app.state, TuiScanState::Dashboard { .. }));
+    assert!(app.compare.baseline_input.is_empty());
+    assert!(app.compare.current_input.is_empty());
+    assert!(app.compare.diff.is_none());
+}
+
+#[test]
+fn m10_6_v2_comparison_filters_and_uncertain_exclusion() {
+    use cleanlens::tui::{CompareFilter, TuiScanState};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct LocalGuard(PathBuf);
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("cl_m10_6_v2_{pid}_{seq}"));
+    fs::create_dir(&base).expect("create temp base");
+    let _guard = LocalGuard(base.clone());
+
+    let p1 = base.join("base.json");
+    let p2 = base.join("cur.json");
+    // Baseline is complete; current is incomplete -> removed_maybe becomes NotObservedInCurrent.
+    write_v2_report_json(
+        &p1,
+        "/tmp/cmp",
+        false,
+        &[
+            ("", 3, 300, 16384, false),
+            ("shrank", 1, 200, 12288, false),
+            ("missing_cur", 1, 50, 2048, false),
+            ("same", 1, 50, 2048, false),
+        ],
+        &[
+            ("shrank/a", 200, 12288),
+            ("missing_cur/b", 50, 2048),
+            ("same/c", 50, 2048),
+        ],
+    );
+    write_v2_report_json(
+        &p2,
+        "/tmp/cmp",
+        true,
+        &[
+            ("", 3, 250, 8192, true),
+            ("shrank", 1, 50, 2048, false),
+            ("grew", 1, 150, 4096, false),
+            ("same", 1, 50, 2048, false),
+        ],
+        &[
+            ("shrank/a", 50, 2048),
+            ("grew/d", 150, 4096),
+            ("same/c", 50, 2048),
+        ],
+    );
+
+    let mut app = TuiApp::dashboard(None);
+    app.open_compare();
+    app.compare.baseline_input = p1.to_string_lossy().into_owned();
+    app.compare.current_input = p2.to_string_lossy().into_owned();
+    assert!(app.load_comparison());
+    assert!(matches!(app.state, TuiScanState::CompareResults));
+    assert_eq!(app.compare.filter, CompareFilter::ChangesOnly);
+
+    let mut terminal = Terminal::new(TestBackend::new(110, 32)).expect("terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw compare results");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Status: COMPARE"));
+    assert!(text.contains("WARNING: COMPARISON INVOLVES INCOMPLETE SCAN(S)"));
+    assert!(text.contains("Folder totals are nested; do not add rows together."));
+    assert!(text.contains("[NOT OBSERVED] missing_cur: delta unknown"));
+    assert!(!text.contains("[Removed] missing_cur"));
+
+    // Verify filter cycle: Growing -> Shrinking -> Uncertain -> All -> ChangesOnly
+    app.handle_compare_results_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert_eq!(app.compare.filter, CompareFilter::Growing);
+    {
+        let folders = app
+            .compare
+            .diff
+            .as_ref()
+            .unwrap()
+            .folder_diffs
+            .as_ref()
+            .unwrap();
+        assert!(
+            app.compare
+                .visible_indices
+                .iter()
+                .all(|&i| folders[i].is_growing())
+        );
+        assert!(
+            app.compare
+                .visible_indices
+                .iter()
+                .all(|&i| folders[i].path != "missing_cur")
+        );
+    }
+
+    app.handle_compare_results_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert_eq!(app.compare.filter, CompareFilter::Shrinking);
+    {
+        let folders = app
+            .compare
+            .diff
+            .as_ref()
+            .unwrap()
+            .folder_diffs
+            .as_ref()
+            .unwrap();
+        assert!(
+            app.compare
+                .visible_indices
+                .iter()
+                .all(|&i| folders[i].is_shrinking())
+        );
+    }
+
+    app.handle_compare_results_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert_eq!(app.compare.filter, CompareFilter::Uncertain);
+    {
+        let folders = app
+            .compare
+            .diff
+            .as_ref()
+            .unwrap()
+            .folder_diffs
+            .as_ref()
+            .unwrap();
+        assert_eq!(app.compare.visible_indices.len(), 1);
+        assert_eq!(folders[app.compare.visible_indices[0]].path, "missing_cur");
+    }
+
+    app.handle_compare_results_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert_eq!(app.compare.filter, CompareFilter::All);
+    {
+        let folders = app
+            .compare
+            .diff
+            .as_ref()
+            .unwrap()
+            .folder_diffs
+            .as_ref()
+            .unwrap();
+        assert_eq!(app.compare.visible_indices.len(), folders.len());
+    }
+}
+
+#[test]
+fn m10_6_v1_combinations_and_error_cases_and_narrow_render() {
+    use cleanlens::tui::TuiScanState;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct LocalGuard(PathBuf);
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("cl_m10_6_v1_{pid}_{seq}"));
+    fs::create_dir(&base).expect("create temp base");
+    let _guard = LocalGuard(base.clone());
+
+    let v1 = base.join("v1.json");
+    let v2 = base.join("v2.json");
+    let v2_other_root = base.join("v2_other.json");
+    let bad = base.join("bad.json");
+    let sym = base.join("sym.json");
+    write_v1_report_json(&v1, "/tmp/r", &["a.txt"]);
+    write_v2_report_json(
+        &v2,
+        "/tmp/r",
+        false,
+        &[("", 1, 100, 4096, false)],
+        &[("a.txt", 100, 4096)],
+    );
+    write_v2_report_json(
+        &v2_other_root,
+        "/tmp/other",
+        false,
+        &[("", 1, 100, 4096, false)],
+        &[("a.txt", 100, 4096)],
+    );
+    fs::write(&bad, b"{not json").expect("write bad json");
+    symlink(&v1, &sym).expect("symlink report");
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+
+    // V1/V1, V1/V2, V2/V1 all show folder comparison unavailable.
+    for (a, b) in [(&v1, &v1), (&v1, &v2), (&v2, &v1)] {
+        let mut app = TuiApp::dashboard(None);
+        app.open_compare();
+        app.compare.baseline_input = a.to_string_lossy().into_owned();
+        app.compare.current_input = b.to_string_lossy().into_owned();
+        assert!(app.load_comparison());
+        terminal
+            .draw(|frame| render_tui(frame, &app))
+            .expect("draw v1 combo");
+        assert!(buffer_text(&terminal).contains("Folder comparison unavailable"));
+    }
+
+    // Error cases: missing, malformed, symlink, mismatched root, hostile path escaped.
+    for (a, b) in [
+        (base.join("missing\x1b[31m.json"), v1.clone()),
+        (bad.clone(), v1.clone()),
+        (sym.clone(), v1.clone()),
+        (v2.clone(), v2_other_root.clone()),
+    ] {
+        let mut app = TuiApp::dashboard(None);
+        app.open_compare();
+        app.compare.baseline_input = a.to_string_lossy().into_owned();
+        app.compare.current_input = b.to_string_lossy().into_owned();
+        assert!(!app.load_comparison());
+        assert!(matches!(app.state, TuiScanState::CompareInput));
+        assert!(app.compare.error.is_some());
+        terminal
+            .draw(|frame| render_tui(frame, &app))
+            .expect("draw compare error");
+        assert!(!buffer_text(&terminal).contains('\x1b'));
+    }
+
+    // Narrow terminals render both CompareInput and CompareResults without panicking.
+    let mut app = TuiApp::dashboard(None);
+    app.open_compare();
+    for (w, h) in [(30, 10), (15, 5)] {
+        let mut narrow = Terminal::new(TestBackend::new(w, h)).expect("narrow terminal");
+        narrow
+            .draw(|frame| render_tui(frame, &app))
+            .expect("draw narrow compare input");
+    }
+    app.compare.baseline_input = v1.to_string_lossy().into_owned();
+    app.compare.current_input = v2.to_string_lossy().into_owned();
+    assert!(app.load_comparison());
+    for (w, h) in [(30, 10), (15, 5)] {
+        let mut narrow = Terminal::new(TestBackend::new(w, h)).expect("narrow terminal");
+        narrow
+            .draw(|frame| render_tui(frame, &app))
+            .expect("draw narrow compare results");
+    }
+}
+
+#[test]
+fn m10_6_complete_added_removed_all_filters_clamping_and_truncation() {
+    use cleanlens::tui::{CompareFilter, TuiScanState};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct LocalGuard(PathBuf);
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("cl_m10_6_complete_{pid}_{seq}"));
+    fs::create_dir(&base).expect("create temp base");
+    let _guard = LocalGuard(base.clone());
+
+    let p1 = base.join("base.json");
+    let p2 = base.join("cur.json");
+    // Complete vs complete: confirmed Removed ("gone"), confirmed Added ("newdir"),
+    // Changed ("grew" and "shrank"), Unchanged ("same"). Also 4 removed / 4 added files.
+    write_v2_report_json(
+        &p1,
+        "/tmp/cmp2",
+        false,
+        &[
+            ("", 6, 300, 16384, false),
+            ("gone", 4, 200, 8192, false),
+            ("shrank", 1, 80, 4096, false),
+            ("same", 1, 20, 4096, false),
+        ],
+        &[
+            ("gone/r1", 50, 2048),
+            ("gone/r2", 50, 2048),
+            ("gone/r3", 50, 2048),
+            ("gone/r4", 50, 2048),
+            ("shrank/s", 80, 4096),
+            ("same/u", 20, 4096),
+        ],
+    );
+    write_v2_report_json(
+        &p2,
+        "/tmp/cmp2",
+        false,
+        &[
+            ("", 6, 260, 20480, false),
+            ("newdir", 4, 200, 12288, false),
+            ("shrank", 1, 40, 4096, false),
+            ("same", 1, 20, 4096, false),
+        ],
+        &[
+            ("newdir/a1", 50, 2048),
+            ("newdir/a2", 50, 2048),
+            ("newdir/a3", 50, 2048),
+            ("newdir/a4", 50, 6144),
+            ("shrank/s", 40, 4096),
+            ("same/u", 20, 4096),
+        ],
+    );
+
+    let mut app = TuiApp::dashboard(None);
+    app.open_compare();
+    app.compare.baseline_input = p1.to_string_lossy().into_owned();
+    app.compare.current_input = p2.to_string_lossy().into_owned();
+    assert!(app.load_comparison());
+    assert!(matches!(app.state, TuiScanState::CompareResults));
+
+    let mut terminal = Terminal::new(TestBackend::new(110, 36)).expect("terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw complete compare");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Comparison Details"), "screen:\n{text}");
+    assert!(
+        !text.contains("Skipped Entries & Errors"),
+        "screen:\n{text}"
+    );
+    assert!(text.contains("[Added] newdir"), "screen:\n{text}");
+    assert!(text.contains("[Removed] gone"), "screen:\n{text}");
+    assert!(!text.contains("[Unchanged] same"), "screen:\n{text}");
+    assert!(text.contains("(+2 more added)"), "screen:\n{text}");
+    assert!(text.contains("(+2 more removed)"), "screen:\n{text}");
+
+    // Move to All, select last item, verify clamping when cycling back to Uncertain (empty).
+    for _ in 0..4 {
+        app.handle_compare_results_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    }
+    assert_eq!(app.compare.filter, CompareFilter::All);
+    let all_len = app.compare.visible_indices.len();
+    assert_eq!(all_len, 5); // "", newdir, gone, shrank, same
+    for _ in 0..10 {
+        app.handle_compare_results_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    assert_eq!(app.compare.selected, all_len - 1);
+
+    // Cycle back to ChangesOnly -> Growing -> Shrinking -> Uncertain (0 items).
+    app.handle_compare_results_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert_eq!(app.compare.filter, CompareFilter::ChangesOnly);
+    assert_eq!(app.compare.visible_indices.len(), 4);
+    assert!(app.compare.selected < app.compare.visible_indices.len());
+
+    app.handle_compare_results_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert_eq!(app.compare.filter, CompareFilter::Growing);
+    assert!(app.compare.selected < app.compare.visible_indices.len());
+
+    app.handle_compare_results_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert_eq!(app.compare.filter, CompareFilter::Shrinking);
+    assert!(app.compare.selected < app.compare.visible_indices.len());
+
+    app.handle_compare_results_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert_eq!(app.compare.filter, CompareFilter::Uncertain);
+    assert_eq!(app.compare.visible_indices.len(), 0);
+    assert_eq!(app.compare.selected, 0);
+
+    // Short terminal viewport renders cleanly without panicking.
+    let mut short = Terminal::new(TestBackend::new(80, 12)).expect("short terminal");
+    short
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw short compare");
+}
+
+#[test]
+fn m10_6_not_observed_in_baseline_bidi_escaping_and_error_recovery() {
+    use cleanlens::tui::{CompareFilter, TuiScanState};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct LocalGuard(PathBuf);
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("cl_m10_6_unc_{pid}_{seq}"));
+    fs::create_dir(&base).expect("create temp base");
+    let _guard = LocalGuard(base.clone());
+
+    let p1 = base.join("base_inc.json");
+    let p2 = base.join("cur_ok.json");
+    let bidi_name = "dir\u{202e}txt\u{2066}x\u{2069}";
+    // Baseline is incomplete; current is complete -> new folder becomes NotObservedInBaseline.
+    write_v2_report_json(
+        &p1,
+        "/tmp/bidi",
+        true,
+        &[("", 1, 50, 4096, true)],
+        &[("keep/a", 50, 4096)],
+    );
+    write_v2_report_json(
+        &p2,
+        "/tmp/bidi",
+        false,
+        &[("", 2, 100, 8192, false), (bidi_name, 1, 50, 4096, false)],
+        &[("keep/a", 50, 4096), (&format!("{bidi_name}/f"), 50, 4096)],
+    );
+
+    let mut app = TuiApp::dashboard(None);
+    app.open_compare();
+    app.compare.baseline_input = p1.to_string_lossy().into_owned();
+    app.compare.current_input = p2.to_string_lossy().into_owned();
+    assert!(app.load_comparison());
+    assert!(matches!(app.state, TuiScanState::CompareResults));
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 28)).expect("terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw uncertain baseline");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("[NOT OBSERVED IN BASELINE]"));
+    assert!(!text.contains("[Added] dir"));
+    // Bidi override/isolate chars must be escaped, never rendered raw.
+    assert!(!text.contains('\u{202e}'));
+    assert!(!text.contains('\u{2066}'));
+    assert!(!text.contains('\u{2069}'));
+
+    // Uncertain filter includes NotObservedInBaseline.
+    app.compare.filter = CompareFilter::Uncertain;
+    app.compare.rebuild_visible();
+    assert_eq!(app.compare.visible_indices.len(), 1);
+
+    // CompareResults -> 'e' -> CompareInput preserves both paths.
+    app.handle_compare_results_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    assert!(matches!(app.state, TuiScanState::CompareInput));
+    assert_eq!(app.compare.baseline_input, p1.to_string_lossy());
+    assert_eq!(app.compare.current_input, p2.to_string_lossy());
+
+    // Failed load clears stale diff while preserving both paths.
+    let bad_path = base.join("does_not_exist.json");
+    app.compare.current_input = bad_path.to_string_lossy().into_owned();
+    assert!(!app.load_comparison());
+    assert!(matches!(app.state, TuiScanState::CompareInput));
+    assert!(app.compare.diff.is_none());
+    assert!(app.compare.visible_indices.is_empty());
+    assert_eq!(app.compare.baseline_input, p1.to_string_lossy());
+    assert_eq!(app.compare.current_input, bad_path.to_string_lossy());
+
+    // Fixing the path and pressing Enter succeeds cleanly.
+    app.compare.current_input = p2.to_string_lossy().into_owned();
+    app.handle_compare_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.state, TuiScanState::CompareResults));
+    assert!(app.compare.diff.is_some());
+    assert!(app.compare.error.is_none());
+}
+
+#[test]
+fn m10_6_ctrl_c_exits_from_compare_input_while_editing() {
+    use cleanlens::tui::run_tui_interactive_with_backend;
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use std::process::ExitCode;
+
+    let mut events = vec![
+        Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)),
+        Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+    ]
+    .into_iter();
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+    let result =
+        run_tui_interactive_with_backend(None, &mut terminal, |_timeout| Ok(events.next()));
+    assert_eq!(result.expect("ctrl-c exits cleanly"), ExitCode::SUCCESS);
 }
