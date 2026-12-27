@@ -22,6 +22,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 
+use crate::dir_picker::{
+    DirListOutcome, DirListWorker, DirPickerState, PickerEntryKind, PickerError,
+};
 use crate::explain::{EvidenceLevel, explain_folder};
 use crate::file_types::{FileTypeError, FileTypeSummary, compute_file_type_distribution};
 use crate::report::{
@@ -30,7 +33,7 @@ use crate::report::{
 };
 use crate::scanner::{
     FolderSummary, ScanError, ScanOutcome, ScanProgress, ScanReport, scan_dir_cancellable,
-    scan_dir_with_progress, validate_scan_root,
+    scan_dir_with_progress_pinned, validate_scan_root_with_identity,
 };
 
 /// Active report-path field on the comparison input screen.
@@ -432,6 +435,8 @@ pub enum TuiScanState {
         editing_path: bool,
         validation_error: Option<String>,
     },
+    /// Pre-scan interactive descriptor-backed directory browser (no scanning).
+    DirPicker,
     /// Pre-scan confirmation showing read-only safety guarantees before starting.
     Confirm {
         root: PathBuf,
@@ -449,7 +454,7 @@ pub enum TuiScanState {
 
 /// TUI application state backed strictly by an in-memory [`ScanReport`] or
 /// bounded [`ScanProgress`] snapshot.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct TuiApp {
     pub root: String,
     pub state: TuiScanState,
@@ -473,6 +478,12 @@ pub struct TuiApp {
     pub compare: CompareState,
     /// Explicit save-report state on Results screens (`w`).
     pub save: SaveReportState,
+    /// Descriptor-backed interactive directory picker state (`b` / `r`).
+    pub dir_picker: Option<DirPickerState>,
+    /// Pinned `(st_dev, st_ino)` of the confirmed scan root, verified by the scanner.
+    pub pending_identity: Option<(u64, u64)>,
+    /// Context-sensitive help overlay toggle (`?`).
+    pub show_help: bool,
 }
 
 impl TuiApp {
@@ -483,12 +494,11 @@ impl TuiApp {
         let input = initial_path
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let editing_path = input.is_empty();
         Self {
             root: input.clone(),
             state: TuiScanState::Dashboard {
                 input,
-                editing_path,
+                editing_path: false,
                 validation_error: None,
             },
             browse: BrowseState::default(),
@@ -501,6 +511,9 @@ impl TuiApp {
             partial_progress: None,
             compare: CompareState::default(),
             save: SaveReportState::default(),
+            dir_picker: None,
+            pending_identity: None,
+            show_help: false,
         }
     }
 
@@ -528,6 +541,9 @@ impl TuiApp {
             partial_progress: None,
             compare: CompareState::default(),
             save: SaveReportState::default(),
+            dir_picker: None,
+            pending_identity: None,
+            show_help: false,
         }
     }
 
@@ -546,6 +562,9 @@ impl TuiApp {
             partial_progress: None,
             compare: CompareState::default(),
             save: SaveReportState::default(),
+            dir_picker: None,
+            pending_identity: None,
+            show_help: false,
         }
     }
 
@@ -564,6 +583,9 @@ impl TuiApp {
             partial_progress: None,
             compare: CompareState::default(),
             save: SaveReportState::default(),
+            dir_picker: None,
+            pending_identity: None,
+            show_help: false,
         }
     }
 
@@ -582,6 +604,9 @@ impl TuiApp {
             partial_progress: None,
             compare: CompareState::default(),
             save: SaveReportState::default(),
+            dir_picker: None,
+            pending_identity: None,
+            show_help: false,
         }
     }
 
@@ -739,6 +764,9 @@ impl TuiApp {
         self.partial_progress = None;
         self.compare = CompareState::default();
         self.save = SaveReportState::default();
+        self.dir_picker = None;
+        self.pending_identity = None;
+        self.show_help = false;
         self.state = TuiScanState::Dashboard {
             input,
             editing_path: false,
@@ -782,6 +810,7 @@ impl TuiApp {
         match &self.state {
             TuiScanState::Completed(report) | TuiScanState::Incomplete(report) => Some(report),
             TuiScanState::Dashboard { .. }
+            | TuiScanState::DirPicker
             | TuiScanState::Confirm { .. }
             | TuiScanState::CompareInput
             | TuiScanState::CompareResults
@@ -812,13 +841,15 @@ impl TuiApp {
             return false;
         }
         let path = PathBuf::from(&input);
-        match validate_scan_root(&path) {
-            Ok(()) => {
+        match validate_scan_root_with_identity(&path, None) {
+            Ok((dev, ino)) => {
                 self.root = input;
+                self.pending_identity = Some((dev, ino));
                 self.state = TuiScanState::Confirm { root: path };
                 true
             }
             Err(err) => {
+                self.pending_identity = None;
                 self.state = TuiScanState::Dashboard {
                     input,
                     editing_path: false,
@@ -837,8 +868,9 @@ impl TuiApp {
             TuiScanState::Confirm { root } => root.clone(),
             _ => return None,
         };
-        match validate_scan_root(&root) {
-            Ok(()) => {
+        match validate_scan_root_with_identity(&root, self.pending_identity) {
+            Ok((dev, ino)) => {
+                self.pending_identity = Some((dev, ino));
                 self.root = root.to_string_lossy().into_owned();
                 self.live_progress = None;
                 self.partial_progress = None;
@@ -846,6 +878,7 @@ impl TuiApp {
                 Some(root)
             }
             Err(err) => {
+                self.pending_identity = None;
                 let input = root.to_string_lossy().into_owned();
                 self.state = TuiScanState::Dashboard {
                     input,
@@ -854,6 +887,163 @@ impl TuiApp {
                 };
                 None
             }
+        }
+    }
+
+    /// Open the interactive descriptor-backed directory picker at `$HOME` (or `/` if `from_root`).
+    pub fn open_dir_picker(&mut self, from_root: bool) {
+        let res = if from_root {
+            DirPickerState::from_root()
+        } else {
+            DirPickerState::from_home()
+        };
+        match res {
+            Ok(picker) => {
+                self.dir_picker = Some(picker);
+                self.show_help = false;
+                self.state = TuiScanState::DirPicker;
+            }
+            Err(err) => {
+                let input = self.root.clone();
+                self.dir_picker = None;
+                self.state = TuiScanState::Dashboard {
+                    input,
+                    editing_path: false,
+                    validation_error: Some(format!(
+                        "{err} (press r to browse from '/' or e to enter a path)"
+                    )),
+                };
+            }
+        }
+    }
+
+    /// Handle a key press while in `TuiScanState::DirPicker`.
+    pub fn handle_dir_picker_key(&mut self, key: KeyEvent) {
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
+        if self.show_help {
+            if matches!(key.code, KeyCode::Char('?') | KeyCode::Esc) {
+                self.show_help = false;
+            }
+            return;
+        }
+        let Some(ref mut picker) = self.dir_picker else {
+            self.return_to_dashboard();
+            return;
+        };
+
+        if picker.filter_active {
+            match key.code {
+                KeyCode::Esc => {
+                    picker.filter_active = false;
+                    picker.filter_query.clear();
+                    picker.rebuild_visible();
+                    picker.selected = 0;
+                }
+                KeyCode::Enter => {
+                    picker.filter_active = false;
+                }
+                KeyCode::Backspace => {
+                    picker.filter_query.pop();
+                    picker.rebuild_visible();
+                    picker.selected = 0;
+                }
+                KeyCode::Char(ch)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    picker.filter_query.push(ch);
+                    picker.rebuild_visible();
+                    picker.selected = 0;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                self.dir_picker = None;
+                self.return_to_dashboard();
+            }
+            KeyCode::Char('?') => {
+                self.show_help = true;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if picker.selected > 0 {
+                    picker.selected -= 1;
+                }
+                picker.error = None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if picker.selected + 1 < picker.visible_indices.len() {
+                    picker.selected += 1;
+                }
+                picker.error = None;
+            }
+            KeyCode::Char('.') => {
+                picker.toggle_hidden();
+                picker.error = None;
+            }
+            KeyCode::Char('/') => {
+                picker.filter_active = true;
+                picker.error = None;
+            }
+            KeyCode::Backspace | KeyCode::Left => {
+                if let Err(err) = picker.go_parent() {
+                    picker.error = Some(err.to_string());
+                }
+            }
+            KeyCode::Enter => {
+                let target = picker.listing.as_ref().and_then(|l| {
+                    picker
+                        .visible_indices
+                        .get(picker.selected)
+                        .map(|&i| l.entries[i].clone())
+                });
+                if let Some(entry) = target
+                    && let Err(err) = picker.open_child(&entry)
+                {
+                    picker.error = Some(err.to_string());
+                }
+            }
+            KeyCode::Char(' ') | KeyCode::Char('s') => {
+                let use_current = if key.code == KeyCode::Char('s') {
+                    true
+                } else {
+                    match picker.listing.as_ref().and_then(|l| {
+                        picker
+                            .visible_indices
+                            .get(picker.selected)
+                            .map(|&i| &l.entries[i].kind)
+                    }) {
+                        // Selecting a highlighted directory scans that directory;
+                        // symlinks/special files are explicitly refused;
+                        // files or empty listings select the currently browsed directory.
+                        Some(PickerEntryKind::Directory)
+                        | Some(PickerEntryKind::Symlink)
+                        | Some(PickerEntryKind::Special) => false,
+                        Some(PickerEntryKind::File) | None => true,
+                    }
+                };
+                match picker.select_for_scan(use_current) {
+                    Ok(selected) => {
+                        self.root = selected.path.to_string_lossy().into_owned();
+                        self.pending_identity = Some((selected.dev, selected.ino));
+                        self.dir_picker = None;
+                        self.state = TuiScanState::Confirm {
+                            root: selected.path,
+                        };
+                    }
+                    Err(err) => {
+                        if let Some(ref mut p) = self.dir_picker {
+                            p.error = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -935,7 +1125,17 @@ impl TuiApp {
                 KeyCode::Enter => {
                     self.validate_and_confirm();
                 }
+                KeyCode::Char('b') => {
+                    self.open_dir_picker(false);
+                }
+                KeyCode::Char('r') => {
+                    self.open_dir_picker(true);
+                }
+                KeyCode::Char('?') => {
+                    self.show_help = !self.show_help;
+                }
                 KeyCode::Char('e') | KeyCode::Char('/') => {
+                    self.show_help = false;
                     self.state = TuiScanState::Dashboard {
                         input,
                         editing_path: true,
@@ -943,6 +1143,7 @@ impl TuiApp {
                     };
                 }
                 KeyCode::Char('c') => {
+                    self.show_help = false;
                     self.open_compare();
                 }
                 _ => {}
@@ -964,7 +1165,8 @@ impl TuiApp {
         };
         match key.code {
             KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => self.revalidate_for_scan(),
-            KeyCode::Esc | KeyCode::Char('b') | KeyCode::Char('n') | KeyCode::Char('N') => {
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                self.pending_identity = None;
                 self.state = TuiScanState::Dashboard {
                     input: root.to_string_lossy().into_owned(),
                     editing_path: false,
@@ -1411,7 +1613,10 @@ impl WorkerGuard {
         ))
     }
 
-    fn spawn_with_progress(root: &Path) -> io::Result<(Self, mpsc::Receiver<ScanOutcome>)> {
+    fn spawn_with_progress_pinned(
+        root: &Path,
+        expected_identity: Option<(u64, u64)>,
+    ) -> io::Result<(Self, mpsc::Receiver<ScanOutcome>)> {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let worker_root = root.to_path_buf();
@@ -1421,8 +1626,9 @@ impl WorkerGuard {
         let handle = std::thread::Builder::new()
             .name("cleanlens-scan".to_string())
             .spawn(move || {
-                let outcome = scan_dir_with_progress(
+                let outcome = scan_dir_with_progress_pinned(
                     &worker_root,
+                    expected_identity,
                     &worker_cancel,
                     Duration::from_millis(100),
                     |snap| {
@@ -1482,7 +1688,7 @@ fn install_panic_hook() {
 
 fn status_style(label: &str) -> Style {
     match label {
-        "DASHBOARD" => Style::default()
+        "DASHBOARD" | "BROWSE FOLDERS" => Style::default()
             .fg(Color::Blue)
             .add_modifier(Modifier::BOLD),
         "CONFIRM" => Style::default()
@@ -1695,6 +1901,90 @@ fn render_compare_details(diff: &ReportDiff) -> Vec<Line<'static>> {
             format!("  ... (+{} more removed)", diff.removed_files.len() - 2),
             Style::default().fg(Color::DarkGray),
         )));
+    }
+    lines
+}
+
+fn render_dir_picker_lines(picker: &DirPickerState, viewport_rows: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let Some(ref listing) = picker.listing else {
+        if let Some(ref err) = picker.error {
+            lines.push(Line::from(Span::styled(
+                format!("Unable to list directory: {}", escape_for_terminal(err)),
+                Style::default().fg(Color::Red),
+            )));
+            lines.push(Line::from(Span::styled(
+                "Press Bksp/← for parent, s to select current directory, or Esc for Dashboard.",
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "Loading directory entries safely (O_PATH | O_NOFOLLOW)...",
+                Style::default().fg(Color::Cyan),
+            )));
+        }
+        return lines;
+    };
+    if picker.visible_indices.is_empty() {
+        let msg = if listing.entries.is_empty() {
+            "  (empty directory — press s or Space to scan this folder, or Bksp/← for parent)"
+        } else {
+            "  (no matching entries — press . for dotfiles, / to filter, or s to scan current folder)"
+        };
+        lines.push(Line::from(Span::styled(
+            msg,
+            Style::default().fg(Color::DarkGray),
+        )));
+        return lines;
+    }
+
+    let max_rows = viewport_rows.max(1);
+    let total = picker.visible_indices.len();
+    let scroll_start = if picker.selected >= max_rows {
+        (picker.selected + 1).saturating_sub(max_rows)
+    } else {
+        0
+    };
+    let scroll_end = (scroll_start + max_rows).min(total);
+    let selected_row_style = Style::default()
+        .bg(Color::DarkGray)
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD);
+
+    for (offset, &entry_idx) in picker.visible_indices[scroll_start..scroll_end]
+        .iter()
+        .enumerate()
+    {
+        let idx = scroll_start + offset;
+        let is_selected = idx == picker.selected;
+        let marker = if is_selected { ">" } else { " " };
+        let entry = &listing.entries[entry_idx];
+        let name = escape_for_terminal(&entry.name);
+        let line = match entry.kind {
+            PickerEntryKind::Directory => Line::from(vec![Span::styled(
+                format!("{marker} [DIR]     {name}/"),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )]),
+            PickerEntryKind::File => Line::from(Span::styled(
+                format!("{marker} [FILE]    {name}"),
+                Style::default().fg(Color::DarkGray),
+            )),
+            PickerEntryKind::Symlink => Line::from(Span::styled(
+                format!("{marker} [SYMLINK] {name} (not followed)"),
+                Style::default().fg(Color::Yellow),
+            )),
+            PickerEntryKind::Special => Line::from(Span::styled(
+                format!("{marker} [SPECIAL] {name} (pipe/sock/device)"),
+                Style::default().fg(Color::Magenta),
+            )),
+        };
+        if is_selected {
+            lines.push(line.style(selected_row_style));
+        } else {
+            lines.push(line);
+        }
     }
     lines
 }
@@ -2284,27 +2574,179 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
                     Span::raw(escape_for_terminal(err)),
                 ]));
             }
-            let safety = vec![
-                Line::from("• Read-only scan (no deletion or modification)"),
-                Line::from("• Symlinks are never followed"),
-                Line::from("• Descendant mount boundaries are skipped"),
-                Line::from("• Not an atomic filesystem snapshot"),
-            ];
             let footer = if *editing_path {
-                "Type path | Bksp delete | Enter validate | Esc stop editing | Ctrl+C quit"
+                if area.width < 68 {
+                    "Type path | Enter validate | Esc stop"
+                } else {
+                    "Type path | Bksp delete | Enter validate | Esc stop editing | Ctrl+C quit"
+                }
+            } else if area.width < 68 {
+                "b home | r / | c cmp | e edit | ? help | q quit"
             } else {
-                "Enter start | e edit | c compare reports | q/Esc/Ctrl+C quit"
+                "b home | r / | c compare | e edit | Enter start | ? help | q quit"
+            };
+            let info = if app.show_help {
+                vec![
+                    Line::from(Span::styled(
+                        "CleanLens Help — Keyboard Shortcuts",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from("  b : Browse folders starting from $HOME (descriptor-safe)"),
+                    Line::from("  r : Browse folders starting from /"),
+                    Line::from("  e : Edit directory path manually"),
+                    Line::from("  c : Compare two saved JSON reports (no scan)"),
+                    Line::from("  Enter : Validate selected/entered path -> Confirm"),
+                    Line::from("  ? / Esc : Close help"),
+                ]
+            } else {
+                vec![
+                    Line::from(Span::styled(
+                        "Choose an action (no scan starts automatically):",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from("  [b] Browse Home ($HOME)       [r] Browse Filesystem (/)"),
+                    Line::from("  [c] Compare Saved Reports     [e] Edit Path Manually"),
+                    Line::from("  [?] Help                      [q] Quit"),
+                    Line::from(
+                        "• Read-only scan (no deletion or modification); symlinks never followed.",
+                    ),
+                ]
             };
             (
                 "DASHBOARD",
                 summary,
-                " Start Scan ".to_string(),
+                if app.show_help {
+                    " Help ".to_string()
+                } else {
+                    " Welcome — Select Action ".to_string()
+                },
                 Style::default().fg(Color::Blue),
-                safety,
+                info,
                 vec![Line::from("Ready — waiting for explicit user start.")],
                 Style::default().fg(Color::DarkGray),
                 footer,
                 if *editing_path {
+                    Style::default().fg(Color::Yellow)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                },
+            )
+        }
+        TuiScanState::DirPicker => {
+            let Some(ref picker) = app.dir_picker else {
+                return;
+            };
+            let hidden_label = if picker.show_hidden {
+                "shown"
+            } else {
+                "hidden"
+            };
+            let mut summary = vec![
+                Line::from(format!(
+                    "Current directory: {}",
+                    escape_for_terminal(&picker.current_path().to_string_lossy())
+                )),
+                Line::from(format!(
+                    "Depth: {} / {} | Dotfiles: {} | Filter: {}",
+                    picker.depth(),
+                    crate::dir_picker::MAX_PICKER_DEPTH,
+                    hidden_label,
+                    if picker.filter_query.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        escape_for_terminal(&picker.filter_query)
+                    }
+                )),
+            ];
+            if let Some(ref listing) = picker.listing {
+                if listing.truncated {
+                    summary.push(Line::from(Span::styled(
+                        format!(
+                            "Listing truncated at {} entries (sorted); narrow with / filter.",
+                            crate::dir_picker::MAX_PICKER_ENTRIES
+                        ),
+                        Style::default().fg(Color::Yellow),
+                    )));
+                }
+                if listing.entry_errors > 0 {
+                    summary.push(Line::from(Span::styled(
+                        format!(
+                            "{} entry inspection error(s) (permission denied or raced).",
+                            listing.entry_errors
+                        ),
+                        Style::default().fg(Color::Yellow),
+                    )));
+                }
+            }
+            if let Some(ref err) = picker.error {
+                summary.push(Line::from(vec![
+                    Span::styled("Notice: ", Style::default().fg(Color::Red)),
+                    Span::raw(escape_for_terminal(err)),
+                ]));
+            }
+            let viewport_rows = chunks[2].height.saturating_sub(2) as usize;
+            let (title, body) = if app.show_help {
+                (
+                    " Directory Picker Help ".to_string(),
+                    vec![
+                        Line::from("  ↑/↓ or j/k : Move selection"),
+                        Line::from("  Enter      : Open highlighted directory"),
+                        Line::from(
+                            "  Space      : Select highlighted dir (or current dir if on file/empty)",
+                        ),
+                        Line::from(
+                            "  s          : Always select currently browsed directory -> Confirm",
+                        ),
+                        Line::from("  Bksp/Left  : Parent directory"),
+                        Line::from("  .          : Toggle hidden dotfiles"),
+                        Line::from("  /          : Filter current directory"),
+                        Line::from("  Esc        : Cancel back to Dashboard"),
+                    ],
+                )
+            } else {
+                (
+                    format!(" Browse Directories ({}) ", picker.visible_indices.len()),
+                    render_dir_picker_lines(picker, viewport_rows),
+                )
+            };
+            let footer = if picker.filter_active {
+                if area.width < 68 {
+                    "Filter: type | Enter apply | Esc clear"
+                } else {
+                    "Filter: type text | Bksp del | Enter apply | Esc clear"
+                }
+            } else if area.width < 76 {
+                "↑/↓ move | Enter open | Space/s select | Bksp parent | Esc back"
+            } else {
+                "↑/↓ move | Enter open | Space select | s current dir | Bksp/← parent | . hidden | / filter | Esc back"
+            };
+            let picker_details = if picker.listing.is_none() && picker.error.is_none() {
+                vec![Line::from(
+                    "Waiting for descriptor-relative directory listing...",
+                )]
+            } else {
+                vec![Line::from(
+                    "s selects current dir | Space selects highlighted dir | Symlinks & special files refused.",
+                )]
+            };
+            (
+                "BROWSE FOLDERS",
+                summary,
+                title,
+                Style::default().fg(Color::Cyan),
+                body,
+                picker_details,
+                if picker.error.is_some() {
+                    Style::default().fg(Color::Red)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                },
+                footer,
+                if picker.filter_active {
                     Style::default().fg(Color::Yellow)
                 } else {
                     Style::default().fg(Color::DarkGray)
@@ -2340,7 +2782,11 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
                     "Root will be revalidated immediately before start.",
                 )],
                 Style::default().fg(Color::Yellow),
-                "Enter/y start scan | Esc/b/n back to Dashboard | Ctrl+C quit",
+                if area.width < 60 {
+                    "Enter/y scan | Esc/n back | Ctrl+C quit"
+                } else {
+                    "Enter/y start scan | Esc/n back to Dashboard | Ctrl+C quit"
+                },
                 Style::default().fg(Color::Yellow),
             )
         }
@@ -2591,7 +3037,11 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
                     Style::default().fg(Color::Yellow),
                 ),
                 SavePhase::Inactive => (
-                    "↑/↓ move | f/Tab view | w save | / search | s/1-4 sort | d dash | q quit",
+                    if area.width < 72 {
+                        "↑/↓ | f/Tab view | w save | / find | d dash | q quit"
+                    } else {
+                        "↑/↓ move | f/Tab view | w save | / search | s/1-4 sort | d dash | q quit"
+                    },
                     Style::default().fg(Color::DarkGray),
                 ),
             };
@@ -2681,7 +3131,11 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
                     Style::default().fg(Color::Yellow),
                 ),
                 SavePhase::Inactive => (
-                    "↑/↓ move | f/Tab view | w save | / search | s/1-4 sort | d dash | q quit",
+                    if area.width < 72 {
+                        "↑/↓ | f/Tab view | w save | / find | d dash | q quit"
+                    } else {
+                        "↑/↓ move | f/Tab view | w save | / search | s/1-4 sort | d dash | q quit"
+                    },
                     Style::default().fg(Color::DarkGray),
                 ),
             };
@@ -2996,9 +3450,61 @@ where
     let mut app = TuiApp::dashboard(initial_path);
     let mut worker: Option<WorkerGuard> = None;
     let mut outcome_rx: Option<mpsc::Receiver<ScanOutcome>> = None;
+    let mut dir_worker: Option<DirListWorker> = None;
+    let mut dir_rx: Option<mpsc::Receiver<DirListOutcome>> = None;
     let mut fatal_err: Option<ScanError> = None;
 
     loop {
+        if matches!(app.state, TuiScanState::DirPicker) {
+            if let Some((dw, rx)) = dir_worker.as_ref().zip(dir_rx.as_ref()) {
+                match rx.try_recv() {
+                    Ok((gen_id, res)) => {
+                        let _ = dw;
+                        dir_rx = None;
+                        dir_worker = None;
+                        if let Some(ref mut picker) = app.dir_picker {
+                            match res {
+                                Ok(listing) => {
+                                    let _ = picker.apply_listing_for_generation(gen_id, listing);
+                                }
+                                Err(PickerError::Cancelled) => {}
+                                Err(err) => {
+                                    picker.error = Some(err.to_string());
+                                }
+                            }
+                        }
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        dir_rx = None;
+                        dir_worker = None;
+                        if let Some(ref mut picker) = app.dir_picker {
+                            picker.error =
+                                Some("directory listing worker disconnected".to_string());
+                        }
+                    }
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
+            if dir_worker.is_none()
+                && let Some(ref mut picker) = app.dir_picker
+                && picker.listing.is_none()
+                && picker.error.is_none()
+            {
+                match DirListWorker::spawn(picker.current_fd(), picker.generation()) {
+                    Ok((dw, rx)) => {
+                        dir_worker = Some(dw);
+                        dir_rx = Some(rx);
+                    }
+                    Err(err) => {
+                        picker.error = Some(err.to_string());
+                    }
+                }
+            }
+        } else if dir_worker.is_some() {
+            dir_rx = None;
+            dir_worker = None;
+        }
+
         if matches!(app.state, TuiScanState::Scanning)
             && let (Some(w), Some(rx)) = (worker.as_mut(), outcome_rx.as_ref())
         {
@@ -3041,6 +3547,8 @@ where
             let ctrl_c =
                 key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
             if ctrl_c {
+                drop(dir_rx.take());
+                drop(dir_worker.take());
                 if let (Some(w), Some(rx)) = (worker.take(), outcome_rx.take()) {
                     fatal_err = cancel_and_drain_worker(&mut app, w, rx);
                     let _ = terminal.draw(|frame| render_tui(frame, &app));
@@ -3051,17 +3559,32 @@ where
             match &app.state {
                 TuiScanState::Dashboard { editing_path, .. } => {
                     if !*editing_path && matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
-                        break;
+                        if app.show_help && key.code == KeyCode::Esc {
+                            app.show_help = false;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        app.handle_dashboard_key(key);
                     }
-                    app.handle_dashboard_key(key);
+                }
+                TuiScanState::DirPicker => {
+                    let prev_gen = app.dir_picker.as_ref().map(|p| p.generation());
+                    app.handle_dir_picker_key(key);
+                    let new_gen = app.dir_picker.as_ref().map(|p| p.generation());
+                    if !matches!(app.state, TuiScanState::DirPicker) || prev_gen != new_gen {
+                        dir_rx = None;
+                        dir_worker = None;
+                    }
                 }
                 TuiScanState::Confirm { .. } => {
                     if key.code == KeyCode::Char('q') {
                         break;
                     }
                     if let Some(root) = app.handle_confirm_key(key) {
-                        let (w, rx) = WorkerGuard::spawn_with_progress(&root)
-                            .map_err(TuiRunError::Terminal)?;
+                        let (w, rx) =
+                            WorkerGuard::spawn_with_progress_pinned(&root, app.pending_identity)
+                                .map_err(TuiRunError::Terminal)?;
                         worker = Some(w);
                         outcome_rx = Some(rx);
                     }

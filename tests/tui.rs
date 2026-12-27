@@ -1303,6 +1303,9 @@ fn m10_5a_narrow_terminals_render_new_states_without_panic() {
             partial_progress: None,
             compare: Default::default(),
             save: Default::default(),
+            dir_picker: None,
+            pending_identity: None,
+            show_help: false,
         },
         TuiApp::scanning(Path::new("/tmp/scan")),
         TuiApp::cancelled(Path::new("/tmp/cancel")),
@@ -2548,4 +2551,549 @@ fn m13_2_save_report_confirm_cancel_rejections_and_recovery() {
             .draw(|frame| render_tui(frame, &app))
             .expect("draw narrow save input");
     }
+}
+
+#[test]
+fn m16_3_welcome_dashboard_shortcuts_and_help_toggle_without_auto_scan() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut app = TuiApp::dashboard(None);
+    assert!(matches!(
+        app.state,
+        cleanlens::tui::TuiScanState::Dashboard {
+            editing_path: false,
+            ..
+        }
+    ));
+    assert!(app.dir_picker.is_none());
+    assert!(app.pending_identity.is_none());
+    assert!(!app.show_help);
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw welcome dashboard");
+    let rendered = buffer_text(&terminal);
+    assert!(rendered.contains("Browse Home"), "{rendered}");
+    assert!(rendered.contains("Browse Filesystem"), "{rendered}");
+    assert!(rendered.contains("Compare Saved Reports"), "{rendered}");
+
+    // Toggle Help with '?'.
+    app.handle_dashboard_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+    assert!(app.show_help);
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw dashboard help");
+    let help_rendered = buffer_text(&terminal);
+    assert!(help_rendered.contains("Help"), "{help_rendered}");
+
+    // Close Help, switch to CompareInput with 'c', return with Esc.
+    app.handle_dashboard_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+    assert!(!app.show_help);
+    app.handle_dashboard_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    assert!(matches!(
+        app.state,
+        cleanlens::tui::TuiScanState::CompareInput
+    ));
+    app.handle_compare_input_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.handle_compare_input_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(matches!(
+        app.state,
+        cleanlens::tui::TuiScanState::Dashboard { .. }
+    ));
+
+    // 'e' starts path editing; Esc exits path editing without scanning.
+    app.handle_dashboard_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    assert!(matches!(
+        app.state,
+        cleanlens::tui::TuiScanState::Dashboard {
+            editing_path: true,
+            ..
+        }
+    ));
+    app.handle_dashboard_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(
+        app.state,
+        cleanlens::tui::TuiScanState::Dashboard {
+            editing_path: false,
+            ..
+        }
+    ));
+    assert!(app.pending_identity.is_none());
+
+    // 'r' opens root filesystem browser without starting a scan.
+    app.handle_dashboard_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(matches!(app.state, cleanlens::tui::TuiScanState::DirPicker));
+    assert!(app.dir_picker.is_some());
+    assert!(app.pending_identity.is_none());
+}
+
+#[test]
+fn m16_3_dir_picker_navigation_hidden_filter_and_special_entry_refusal() {
+    use cleanlens::dir_picker::{DirPickerState, PickerEntryKind, resolve_home_stack_from};
+    use cleanlens::tui::TuiScanState;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::os::unix::fs::symlink;
+
+    let unique = format!(
+        "cleanlens_m16_3_picker_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    );
+    let root = std::env::temp_dir().join(unique);
+    let alpha = root.join("alpha");
+    let nested = alpha.join("nested");
+    let hidden_dir = root.join(".hidden_dir");
+    std::fs::create_dir_all(&nested).expect("create nested");
+    std::fs::create_dir_all(&hidden_dir).expect("create hidden");
+    std::fs::write(root.join("beta.txt"), b"hello").expect("write beta");
+    std::fs::write(nested.join("inner.txt"), b"world").expect("write inner");
+    symlink(&alpha, root.join("link_to_alpha")).expect("create symlink");
+    let fifo_path = root.join("pipe_node");
+    let fifo_created = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    let stack = resolve_home_stack_from(Some(root.as_os_str())).expect("resolve test stack");
+    let mut picker = DirPickerState::from_stack(stack).expect("from_stack");
+    picker.refresh_sync().expect("refresh_sync");
+
+    let mut app = TuiApp::dashboard(None);
+    app.dir_picker = Some(picker);
+    app.state = TuiScanState::DirPicker;
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw dir picker");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("[DIR]"), "{text}");
+    assert!(text.contains("[FILE]"), "{text}");
+    assert!(text.contains("[SYMLINK]"), "{text}");
+    if fifo_created {
+        assert!(text.contains("[SPECIAL]"), "{text}");
+    }
+    // Hidden entries are hidden initially.
+    assert!(!text.contains(".hidden_dir"), "{text}");
+
+    // Toggle hidden entries with '.'.
+    app.handle_dir_picker_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE));
+    assert!(app.dir_picker.as_ref().expect("picker").show_hidden);
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw with hidden");
+    let text_hidden = buffer_text(&terminal);
+    assert!(text_hidden.contains(".hidden_dir"), "{text_hidden}");
+
+    // Select the symlink entry and verify Enter/Space refuse it.
+    let link_pos = {
+        let p = app.dir_picker.as_ref().expect("picker");
+        let listing = p.listing.as_ref().expect("listing");
+        p.visible_indices
+            .iter()
+            .position(|&idx| listing.entries[idx].kind == PickerEntryKind::Symlink)
+            .expect("symlink visible")
+    };
+    app.dir_picker.as_mut().expect("picker").selected = link_pos;
+    app.handle_dir_picker_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(matches!(app.state, TuiScanState::DirPicker));
+    assert!(app.dir_picker.as_ref().expect("picker").error.is_some());
+
+    // Enter on a regular file is also refused.
+    let file_pos = {
+        let p = app.dir_picker.as_ref().expect("picker");
+        let listing = p.listing.as_ref().expect("listing");
+        p.visible_indices
+            .iter()
+            .position(|&idx| listing.entries[idx].kind == PickerEntryKind::File)
+            .expect("file visible")
+    };
+    app.dir_picker.as_mut().expect("picker").selected = file_pos;
+    app.handle_dir_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.state, TuiScanState::DirPicker));
+    assert!(app.dir_picker.as_ref().expect("picker").error.is_some());
+
+    // Filter with '/' for "alpha", move selection to alpha (index 0), then Enter to descend.
+    app.handle_dir_picker_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    for ch in "alpha".chars() {
+        app.handle_dir_picker_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_dir_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_dir_picker_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    app.handle_dir_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.dir_picker.as_ref().expect("picker").current_path(),
+        alpha.as_path()
+    );
+
+    // Backspace returns to parent (root), then refresh_sync reloads parent entries.
+    app.handle_dir_picker_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(
+        app.dir_picker.as_ref().expect("picker").current_path(),
+        root.as_path()
+    );
+    app.dir_picker
+        .as_mut()
+        .expect("picker")
+        .refresh_sync()
+        .expect("refresh parent");
+
+    // Narrow terminals render DirPicker cleanly without panic.
+    for (w, h) in [(30, 10), (15, 5)] {
+        let mut narrow = Terminal::new(TestBackend::new(w, h)).expect("narrow terminal");
+        narrow
+            .draw(|frame| render_tui(frame, &app))
+            .expect("draw narrow dir picker");
+    }
+
+    // Space on current directory (or selected dir) transitions to Confirm with pinned identity.
+    // Move selection to alpha directory first.
+    let alpha_pos = {
+        let p = app.dir_picker.as_ref().expect("picker");
+        let listing = p.listing.as_ref().expect("listing");
+        p.visible_indices
+            .iter()
+            .position(|&idx| listing.entries[idx].name == "alpha")
+            .expect("alpha visible")
+    };
+    app.dir_picker.as_mut().expect("picker").selected = alpha_pos;
+    app.handle_dir_picker_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(matches!(
+        app.state,
+        TuiScanState::Confirm { ref root } if root == &alpha
+    ));
+    assert!(app.pending_identity.is_some());
+    assert!(app.dir_picker.is_none());
+
+    // Esc from DirPicker cancels back to Dashboard.
+    app.dir_picker = Some({
+        let s = resolve_home_stack_from(Some(root.as_os_str())).expect("stack");
+        let mut p = DirPickerState::from_stack(s).expect("from_stack");
+        p.refresh_sync().expect("refresh");
+        p
+    });
+    app.state = TuiScanState::DirPicker;
+    app.handle_dir_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(app.state, TuiScanState::Dashboard { .. }));
+    assert!(app.dir_picker.is_none());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn m16_3_pinned_identity_scan_runs_and_stale_generation_listing_is_ignored() {
+    use cleanlens::dir_picker::{DirListing, DirPickerState, resolve_home_stack_from};
+    use cleanlens::tui::TuiScanState;
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use std::process::ExitCode;
+    use std::time::{Duration, Instant};
+
+    let unique = format!(
+        "cleanlens_m16_3_pinned_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    );
+    let root = std::env::temp_dir().join(unique);
+    let target = root.join("target_dir");
+    std::fs::create_dir_all(&target).expect("create target");
+    std::fs::write(target.join("sample.txt"), b"abcdef").expect("write sample");
+
+    let stack = resolve_home_stack_from(Some(root.as_os_str())).expect("stack");
+    let mut picker = DirPickerState::from_stack(stack).expect("from_stack");
+    picker.refresh_sync().expect("refresh");
+
+    // Stale generation listing is ignored when generation does not match.
+    let current_gen = picker.generation();
+    let empty_listing = DirListing {
+        entries: vec![],
+        truncated: false,
+        entry_errors: 0,
+    };
+    assert!(!picker.apply_listing_for_generation(current_gen + 1, empty_listing));
+    assert!(!picker.visible_indices.is_empty());
+
+    // Select target_dir via Space -> Confirm -> pinned identity is preserved.
+    let target_pos = {
+        let listing = picker.listing.as_ref().expect("listing");
+        picker
+            .visible_indices
+            .iter()
+            .position(|&idx| listing.entries[idx].name == "target_dir")
+            .expect("target_dir visible")
+    };
+    picker.selected = target_pos;
+
+    let mut app = TuiApp::dashboard(None);
+    app.dir_picker = Some(picker);
+    app.state = TuiScanState::DirPicker;
+    app.handle_dir_picker_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(matches!(
+        app.state,
+        TuiScanState::Confirm { ref root } if root == &target
+    ));
+    assert!(app.pending_identity.is_some());
+    assert!(app.revalidate_for_scan().is_some());
+
+    // Directory replacement at target_dir is rejected by pinned identity revalidation.
+    let moved = root.join("moved_dir");
+    std::fs::rename(&target, &moved).expect("rename target");
+    std::fs::create_dir_all(&target).expect("recreate target");
+    assert!(app.revalidate_for_scan().is_none());
+
+    // Restore original target for interactive scan run.
+    std::fs::remove_dir_all(&target).expect("remove replacement");
+    std::fs::rename(&moved, &target).expect("restore target");
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+    let mut step = 0usize;
+    let start = Instant::now();
+    let outcome = cleanlens::tui::run_tui_interactive_with_backend(
+        Some(&target),
+        &mut terminal,
+        |_timeout| match step {
+            0 => {
+                step = 1;
+                Ok(Some(Event::Key(KeyEvent::new(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                ))))
+            }
+            1 => {
+                step = 2;
+                Ok(Some(Event::Key(KeyEvent::new(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                ))))
+            }
+            _ => {
+                if start.elapsed() >= Duration::from_millis(250) {
+                    Ok(Some(Event::Key(KeyEvent::new(
+                        KeyCode::Char('q'),
+                        KeyModifiers::NONE,
+                    ))))
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    Ok(None)
+                }
+            }
+        },
+    );
+    assert_eq!(outcome.expect("tui run"), ExitCode::SUCCESS);
+    let rendered = buffer_text(&terminal);
+    assert!(rendered.contains("sample.txt"), "{rendered}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn m16_4_space_and_s_select_current_dir_filter_resets_selection_and_feedback() {
+    use cleanlens::dir_picker::{DirListing, DirPickerState, resolve_home_stack_from};
+    use cleanlens::tui::TuiScanState;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::os::unix::fs::symlink;
+
+    let unique = format!(
+        "cleanlens_m16_4_ux_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    );
+    let root = std::env::temp_dir().join(unique);
+    let only_files = root.join("only_files");
+    let empty_dir = root.join("empty_dir");
+    let sub_dir = root.join("sub_dir");
+    std::fs::create_dir_all(&only_files).expect("create only_files");
+    std::fs::create_dir_all(&empty_dir).expect("create empty_dir");
+    std::fs::create_dir_all(&sub_dir).expect("create sub_dir");
+    std::fs::write(only_files.join("readme.txt"), b"hello").expect("write readme");
+    symlink(&sub_dir, root.join("link_sub")).expect("create symlink");
+
+    // 1. Entering a directory with only files: Space selects the currently browsed directory.
+    let stack = resolve_home_stack_from(Some(only_files.as_os_str())).expect("stack");
+    let mut picker = DirPickerState::from_stack(stack).expect("from_stack");
+    picker.refresh_sync().expect("refresh");
+    assert_eq!(picker.visible_indices.len(), 1);
+
+    let mut app = TuiApp::dashboard(None);
+    app.dir_picker = Some(picker);
+    app.state = TuiScanState::DirPicker;
+    app.handle_dir_picker_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(matches!(
+        app.state,
+        TuiScanState::Confirm { ref root } if root == &only_files
+    ));
+    assert!(app.pending_identity.is_some());
+
+    // 2. 's' always selects the currently browsed directory even when subdirectories are present.
+    let root_stack = resolve_home_stack_from(Some(root.as_os_str())).expect("root stack");
+    let mut root_picker = DirPickerState::from_stack(root_stack).expect("from_stack");
+    root_picker.refresh_sync().expect("refresh root");
+    app.dir_picker = Some(root_picker);
+    app.state = TuiScanState::DirPicker;
+    app.pending_identity = None;
+    app.handle_dir_picker_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    assert!(matches!(
+        app.state,
+        TuiScanState::Confirm { root: ref confirmed_root } if confirmed_root == &root
+    ));
+    assert!(app.pending_identity.is_some());
+
+    // 3. Filtering resets selected index to 0 on every query change.
+    let filter_stack = resolve_home_stack_from(Some(root.as_os_str())).expect("filter stack");
+    let mut filter_picker = DirPickerState::from_stack(filter_stack).expect("from_stack");
+    filter_picker.refresh_sync().expect("refresh");
+    filter_picker.selected = 2;
+    app.dir_picker = Some(filter_picker);
+    app.state = TuiScanState::DirPicker;
+    app.handle_dir_picker_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    app.handle_dir_picker_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    assert_eq!(app.dir_picker.as_ref().expect("picker").selected, 0);
+    app.handle_dir_picker_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(app.dir_picker.as_ref().expect("picker").selected, 0);
+    app.handle_dir_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.dir_picker.as_ref().expect("picker").selected, 0);
+
+    // 4. Empty directory, loading, permission-denied error, and truncated listing feedback.
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+
+    // Empty directory feedback.
+    let empty_stack = resolve_home_stack_from(Some(empty_dir.as_os_str())).expect("empty stack");
+    let mut empty_picker = DirPickerState::from_stack(empty_stack).expect("from_stack");
+    empty_picker.refresh_sync().expect("refresh empty");
+    app.dir_picker = Some(empty_picker);
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw empty dir");
+    assert!(buffer_text(&terminal).contains("empty directory"));
+
+    // Permission-denied / error when listing is None.
+    app.dir_picker.as_mut().expect("picker").listing = None;
+    app.dir_picker.as_mut().expect("picker").error = Some("Permission denied".to_string());
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw error dir");
+    let err_text = buffer_text(&terminal);
+    assert!(err_text.contains("Unable to list directory: Permission denied"));
+
+    // Truncated listing + entry errors feedback.
+    app.dir_picker.as_mut().expect("picker").error = None;
+    app.dir_picker
+        .as_mut()
+        .expect("picker")
+        .apply_listing(DirListing {
+            entries: vec![],
+            truncated: true,
+            entry_errors: 2,
+        });
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw truncated");
+    let trunc_text = buffer_text(&terminal);
+    assert!(trunc_text.contains("Listing truncated at 2000 entries"));
+    assert!(trunc_text.contains("2 entry inspection error(s)"));
+
+    // Narrow terminals render DirPicker cleanly without panic.
+    for (w, h) in [(30, 10), (15, 5)] {
+        let mut narrow = Terminal::new(TestBackend::new(w, h)).expect("narrow terminal");
+        narrow
+            .draw(|frame| render_tui(frame, &app))
+            .expect("draw narrow dir picker");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn m16_4_end_to_end_dir_worker_listing_and_pinned_scan_on_synthetic_tmp() {
+    use cleanlens::dir_picker::{DirListWorker, DirPickerState, resolve_home_stack_from};
+    use cleanlens::tui::TuiScanState;
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use std::process::ExitCode;
+    use std::time::{Duration, Instant};
+
+    let unique = format!(
+        "cleanlens_m16_4_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    );
+    let root = std::env::temp_dir().join(unique);
+    let data_dir = root.join("workspace_data");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+    std::fs::write(data_dir.join("payload.bin"), vec![b'x'; 256]).expect("write payload");
+
+    let stack = resolve_home_stack_from(Some(root.as_os_str())).expect("stack");
+    let mut picker = DirPickerState::from_stack(stack).expect("from_stack");
+
+    let (worker, rx) =
+        DirListWorker::spawn(picker.current_fd(), picker.generation()).expect("spawn worker");
+    let (gen_id, res) = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("recv listing");
+    drop(worker);
+    let listing = res.expect("listing ok");
+    assert!(picker.apply_listing_for_generation(gen_id, listing));
+    assert_eq!(picker.visible_indices.len(), 1);
+
+    let mut app = TuiApp::dashboard(None);
+    app.dir_picker = Some(picker);
+    app.state = TuiScanState::DirPicker;
+    app.handle_dir_picker_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    let selected_root = match &app.state {
+        TuiScanState::Confirm { root } => root.clone(),
+        other => panic!("expected Confirm, got {other:?}"),
+    };
+    assert_eq!(selected_root, data_dir);
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+    let mut step = 0usize;
+    let start = Instant::now();
+    let outcome = cleanlens::tui::run_tui_interactive_with_backend(
+        Some(&selected_root),
+        &mut terminal,
+        |_timeout| match step {
+            0 => {
+                step = 1;
+                Ok(Some(Event::Key(KeyEvent::new(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                ))))
+            }
+            1 => {
+                step = 2;
+                Ok(Some(Event::Key(KeyEvent::new(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                ))))
+            }
+            _ => {
+                if start.elapsed() >= Duration::from_millis(250) {
+                    Ok(Some(Event::Key(KeyEvent::new(
+                        KeyCode::Char('q'),
+                        KeyModifiers::NONE,
+                    ))))
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    Ok(None)
+                }
+            }
+        },
+    );
+    assert_eq!(outcome.expect("tui run"), ExitCode::SUCCESS);
+    let rendered = buffer_text(&terminal);
+    assert!(rendered.contains("payload.bin"), "{rendered}");
+
+    let _ = std::fs::remove_dir_all(&root);
 }

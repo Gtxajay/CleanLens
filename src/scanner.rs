@@ -321,7 +321,7 @@ const TRAVERSAL_RESOLVE_FLAGS: ResolveFlags = ResolveFlags::BENEATH
 /// pathname race if `root` changes concurrently, but root acquisition itself
 /// remains strictly fail-closed: `openat` already rejected `root` and no FD is
 /// opened or returned on that path.
-fn open_root_fd(root: &Path) -> Result<(OwnedFd, u64), ScanError> {
+fn open_root_fd_with_ino(root: &Path) -> Result<(OwnedFd, u64, u64), ScanError> {
     let root_fd = openat(CWD, root, DIR_OPEN_FLAGS, Mode::empty()).map_err(|err| {
         if err == Errno::LOOP {
             return ScanError::RootIsSymlink(root.to_path_buf());
@@ -343,7 +343,13 @@ fn open_root_fd(root: &Path) -> Result<(OwnedFd, u64), ScanError> {
         message: err.to_string(),
     })?;
 
-    Ok((root_fd, root_stat.st_dev))
+    Ok((root_fd, root_stat.st_dev, root_stat.st_ino))
+}
+
+#[cfg(test)]
+fn open_root_fd(root: &Path) -> Result<(OwnedFd, u64), ScanError> {
+    let (fd, dev, _ino) = open_root_fd_with_ino(root)?;
+    Ok((fd, dev))
 }
 
 fn probe_openat2_with<F>(root: &Path, root_fd: &OwnedFd, probe: F) -> Result<(), ScanError>
@@ -383,8 +389,29 @@ fn probe_openat2_capability(root: &Path, root_fd: &OwnedFd) -> Result<(), ScanEr
 /// Opens and immediately drops the descriptor. Reuses [`open_root_fd`] and
 /// [`probe_openat2_capability`] unchanged without traversing any children.
 pub fn validate_scan_root(root: &Path) -> Result<(), ScanError> {
-    let (root_fd, _root_dev) = open_root_fd(root)?;
-    probe_openat2_capability(root, &root_fd)
+    validate_scan_root_with_identity(root, None).map(|_| ())
+}
+
+/// Validate `root` and optionally verify its `(st_dev, st_ino)` matches `expected_identity`.
+///
+/// Returns the observed `(st_dev, st_ino)` on success.
+pub fn validate_scan_root_with_identity(
+    root: &Path,
+    expected_identity: Option<(u64, u64)>,
+) -> Result<(u64, u64), ScanError> {
+    let (root_fd, root_dev, root_ino) = open_root_fd_with_ino(root)?;
+    if let Some((exp_dev, exp_ino)) = expected_identity
+        && (root_dev, root_ino) != (exp_dev, exp_ino)
+    {
+        return Err(ScanError::Io {
+            path: root.to_path_buf(),
+            message: format!(
+                "scan root identity changed (expected ({exp_dev}, {exp_ino}), got ({root_dev}, {root_ino}))"
+            ),
+        });
+    }
+    probe_openat2_capability(root, &root_fd)?;
+    Ok((root_dev, root_ino))
 }
 
 fn is_single_component_name(name: &std::ffi::OsStr) -> bool {
@@ -767,6 +794,46 @@ where
     scan_dir_with_progress_clock(root, cancel, progress_interval, &mut now, &mut on_progress)
 }
 
+/// Like [`scan_dir_with_progress`], but additionally verifies that the acquired root
+/// descriptor matches `expected_identity` `(st_dev, st_ino)` before traversing any children.
+pub fn scan_dir_with_progress_pinned<F>(
+    root: &Path,
+    expected_identity: Option<(u64, u64)>,
+    cancel: &AtomicBool,
+    progress_interval: Duration,
+    mut on_progress: F,
+) -> ScanOutcome
+where
+    F: FnMut(ScanProgress),
+{
+    let mut now = Instant::now;
+    let mut reporter = ProgressReporter::new(progress_interval, &mut now, &mut on_progress);
+    let mut accum = ProgressAccum::default();
+    let res = scan_dir_core_inner_pinned(
+        root,
+        expected_identity,
+        Some(cancel),
+        &mut accum,
+        &mut Some(&mut reporter),
+        #[cfg(test)]
+        None,
+    );
+    match res {
+        Ok(report) => {
+            let progress = reporter.emit_final(&accum, ScanProgressState::Completed);
+            ScanOutcome::Completed { report, progress }
+        }
+        Err(ScanError::Cancelled) => {
+            let partial = reporter.emit_final(&accum, ScanProgressState::Cancelled);
+            ScanOutcome::Cancelled { partial }
+        }
+        Err(error) => {
+            let partial = reporter.emit_final(&accum, ScanProgressState::Failed);
+            ScanOutcome::Failed { error, partial }
+        }
+    }
+}
+
 fn scan_dir_with_progress_clock(
     root: &Path,
     cancel: &AtomicBool,
@@ -877,8 +944,9 @@ fn scan_dir_core_impl(
     #[cfg(test)] hooks: Option<&mut TestHooks<'_>>,
 ) -> (Result<ScanReport, ScanError>, ProgressAccum) {
     let mut accum = ProgressAccum::default();
-    let res = scan_dir_core_inner(
+    let res = scan_dir_core_inner_pinned(
         root,
+        None,
         cancel,
         &mut accum,
         &mut reporter,
@@ -888,8 +956,9 @@ fn scan_dir_core_impl(
     (res, accum)
 }
 
-fn scan_dir_core_inner(
+fn scan_dir_core_inner_pinned(
     root: &Path,
+    expected_identity: Option<(u64, u64)>,
     cancel: Option<&AtomicBool>,
     accum: &mut ProgressAccum,
     reporter: &mut Option<&mut ProgressReporter<'_>>,
@@ -899,7 +968,17 @@ fn scan_dir_core_inner(
         return Err(ScanError::Cancelled);
     }
 
-    let (root_fd, root_dev) = open_root_fd(root)?;
+    let (root_fd, root_dev, root_ino) = open_root_fd_with_ino(root)?;
+    if let Some((exp_dev, exp_ino)) = expected_identity
+        && (root_dev, root_ino) != (exp_dev, exp_ino)
+    {
+        return Err(ScanError::Io {
+            path: root.to_path_buf(),
+            message: format!(
+                "scan root identity changed (expected ({exp_dev}, {exp_ino}), got ({root_dev}, {root_ino}))"
+            ),
+        });
+    }
     #[cfg(test)]
     if let Some(h) = hooks.as_deref_mut() {
         h.record_dir_open();
