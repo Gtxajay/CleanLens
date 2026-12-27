@@ -113,6 +113,8 @@ fn format_report_incomplete_scan_and_estimate_labels() {
         deduplicated_hard_links: 0,
         largest_files: vec![],
         files: vec![PathBuf::from("ok.txt")],
+        file_sizes: vec![],
+        folders: vec![],
         skipped_symlinks: vec![PathBuf::from("bad_link")],
         skipped_mount_points: vec![PathBuf::from("mnt_sub")],
         errors: vec![ScanEntryError {

@@ -1,6 +1,6 @@
 # CleanLens
 
-Read-only Linux filesystem scanner (`cleanlens scan <path>`) with versioned JSON report export and comparison.
+Read-only Linux filesystem scanner with versioned JSON report export, report comparison, and an interactive terminal UI (TUI).
 
 ## CLI Commands & Examples
 
@@ -9,21 +9,34 @@ cleanlens scan <path>
 cleanlens scan <path> --json
 cleanlens scan <path> --json-out <file>
 cleanlens compare <old.json> <new.json>
+cleanlens tui <path>
 ```
 
 ## CLI Exit Codes
 
-* `0`: Complete scan (or successful `compare`).
-* `1`: Fatal error, invalid/conflicting CLI arguments, or report export/parse failure.
-* `2`: Incomplete scan (child traversal errors or skipped mount points; `WARNING: INCOMPLETE SCAN` is printed).
+* `0`: Complete scan, cancelled TUI session, or successful `compare`.
+* `1`: Fatal error (including fatal scan error reported by the TUI worker), invalid/conflicting CLI arguments, or report export/parse failure.
+* `2`: Incomplete scan (child traversal errors or skipped mount points; `WARNING: INCOMPLETE SCAN` is printed in CLI modes).
+
+## Interactive TUI (`cleanlens tui <path>`)
+
+The TUI runs scanning in a background thread (`std::thread` + `std::sync::mpsc`) so the UI remains responsive and supports cooperative cancellation via `Arc<AtomicBool>`. It consumes only in-memory `ScanReport` data and never re-stats, reopens, rescans, or mutates filesystem paths.
+
+* **States**: `SCANNING`, `COMPLETE`, `INCOMPLETE / PARTIAL`, `CANCELLED`, and `FATAL ERROR`.
+* **Navigation**: `Up`/`Down` or `j`/`k` move selection; `Enter`/`Right` or `l` open the selected folder; `Backspace`/`Left` or `h` return to the parent folder.
+* **Sorting**: `s` cycles sort modes; `1` allocated bytes (desc), `2` logical bytes (desc), `3` file count (desc), `4` name (asc).
+* **Search / Filtering**: `/` enters search input mode (case-insensitive substring match over direct entries of the current folder; `q` types into the query while searching); `Backspace` deletes; `Enter` keeps the filter active and returns to navigation; `Esc` in search mode exits and clears the filter; `c` clears an active filter in browse mode. Navigating into or out of a folder clears the query.
+* **Quit / Cancel**: `q`, `Esc` (when not in search mode), or `Ctrl+C` (always). When quitting during a scan, the TUI signals cancellation, joins the worker thread, drains any already-queued worker result (preserving a completed or fatal result if the worker finished first), and restores raw mode and the alternate screen on normal exit, errors, and panics.
+* **Theme & Terminal Safety**: Uses an ANSI-16-compatible btop-inspired Ratatui theme (`BorderType::Rounded`) with bounded viewport rendering and index-based `BrowseEntry` storage. All untrusted paths, folder/file names, error strings, and search queries are escaped via `escape_for_terminal` before rendering.
 
 ## JSON Report Export & Comparison
 
-* **Schema (`schema_version: 1`)**: `SavedReport` records `schema_version`, `root`, `incomplete`, `file_count`, `total_bytes`, `allocated_bytes`, `deduplicated_hard_links`, `largest_files`, `files`, `skipped_symlinks`, `skipped_mount_points`, and `errors`.
+* **Schema V2 (current, `schema_version: 2`)**: `SavedReport` records `schema_version`, `root`, `incomplete`, `file_count`, `total_bytes`, `allocated_bytes`, `deduplicated_hard_links`, `largest_files`, `files`, parallel `file_sizes`, `folders` (`FolderSummary`), `skipped_symlinks`, `skipped_mount_points`, and `errors`. All new exports emit schema version `2`.
+* **Legacy Schema V1 (`schema_version: 1`)**: Older V1 reports remain readable and comparable using strict `deny_unknown_fields` deserialization. V1 reports do not contain `file_sizes` or `folders`; CleanLens never fabricates missing folder summaries or per-file sizes (in the TUI, missing folder summaries are labeled unavailable and missing file sizes appear as `n/a`).
 * **Stdout export (`--json`)**: Emits pure JSON to stdout (`WARNING: INCOMPLETE SCAN` goes to stderr if incomplete).
-* **File export (`--json-out <file>`)**: Writes JSON to a unique temporary file in the destination parent directory (`O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`), calls `flush()` and `sync_all()`, and publishes atomically via `renameat2(..., RENAME_NOREPLACE)`. Never overwrites existing files, never follows destination symlinks, never leaves a truncated destination file on write failure, never creates missing parent directories, and refuses destinations inside the scanned root. *(Note: `ensure_output_outside_scan_root` runs before scanning/opening, so a concurrent rename of the output parent directory between that check and `openat` is a known TOCTOU limitation.)*
+* **File export (`--json-out <file>`)**: Writes JSON to a unique temporary file in the destination parent directory (`O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`, mode `0600`), calls `flush()` and `sync_all()`, and publishes atomically via `renameat2(..., RENAME_NOREPLACE)`. Never overwrites existing files, never follows destination symlinks, never leaves a truncated destination file on write failure, never creates missing parent directories, and refuses destinations inside the scanned root. *(Note: `ensure_output_outside_scan_root` runs before scanning/opening, so a concurrent rename of the output parent directory between that check and `openat` is a known TOCTOU limitation; same-UID concurrent replacement of the staging directory is likewise a residual OS limitation.)*
 * **Non-UTF-8 path limitation**: JSON strings require valid UTF-8. Non-UTF-8 paths are explicitly rejected during JSON serialization rather than collapsed via lossy conversion.
-* **Comparison (`compare <old.json> <new.json>`)**: Opens both inputs with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`, verifies regular files, enforces a **64 MiB** maximum input size before parsing, validates `schema_version == 1`, and computes signed deltas and sorted `added_files` / `removed_files` without rescanning the filesystem. If either report is incomplete, prints `WARNING: COMPARISON INVOLVES INCOMPLETE SCAN(S)`.
+* **Comparison (`compare <old.json> <new.json>`)**: Opens both inputs with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`, verifies regular files, enforces a **64 MiB** maximum input size before parsing (and re-checks bytes read), accepts validated schema versions `1` and `2` (including V1↔V2 comparisons without fabricating missing data), and computes signed deltas and sorted `added_files` / `removed_files` without rescanning the filesystem. If either report is incomplete, prints `WARNING: COMPARISON INVOLVES INCOMPLETE SCAN(S)`.
 
 ## Requirements
 
@@ -36,17 +49,20 @@ cleanlens compare <old.json> <new.json>
 * **Symlinks**: Child symlinks are never followed. They are classified via `ELOOP` or `fstat` on an `O_PATH | O_NOFOLLOW` descriptor and listed under `Skipped symlinks`. Intentionally skipped symlinks alone do not mark a scan incomplete.
 * **Mount boundaries**: Enforces `RESOLVE_NO_XDEV` on every `openat2` lookup and additionally checks `st_dev` against the scan root. Same-filesystem bind mounts on directories/files are blocked by `RESOLVE_NO_XDEV` (`EXDEV`, recorded as a generic incomplete-scan error). `RESOLVE_NO_XDEV` is not a complete Btrfs subvolume boundary; `st_dev` checks catch subvolumes with distinct device IDs as skipped mount points.
 * **Special files**: Child metadata is inspected with `O_PATH | O_NOFOLLOW | O_CLOEXEC` + `fstat()`. FIFOs, sockets, and devices are never opened for ordinary reading.
-* **Error & retry behavior**:
+* **Directory identity**: Saves `(st_dev, st_ino)` from the `O_PATH` inspection FD and verifies the opened directory FD matches before descending.
+* **Error, retry & cancellation behavior**:
   * `EAGAIN` is retried up to 3 times (4 attempts total).
   * `ENOSYS` is fatal at any point.
-  * Child `EPERM`, `EACCES`, `ENOENT`, `EXDEV`, and `EMFILE`/`ENFILE` are recorded as non-fatal `ScanEntryError`s and mark the scan `INCOMPLETE SCAN`.
+  * Child `EPERM`, `EACCES`, `ENOENT`, `EXDEV`, and `EMFILE`/`ENFILE` are recorded as non-fatal `ScanEntryError`s and mark the scan `INCOMPLETE SCAN` (propagating incomplete status to ancestor `FolderSummary` entries without fabricating summaries for unopened directories).
+  * Cancellation (`scan_dir_cancellable`) is checked before/after root acquisition, inside `EAGAIN` retry loops, per directory entry while listing, at each DFS iteration, and during candidate aggregation, releasing all retained `OwnedFd`s via RAII. In-memory sorting steps are not interruptible mid-sort.
 * **Descriptor limits**: Iterative DFS retains at most `MAX_OPEN_DIR_FDS = 64` simultaneously open directory FDs (`root_fd`, active ancestors, a child directory FD being opened, and any active listing `Dir` FD), plus at most `1` temporary `O_PATH` metadata FD (closed before descending), for `<= 65` total scanner FDs.
 * **Known limitations**:
   * `RESOLVE_BENEATH` constrains lookups relative to an open directory FD; if an already-opened directory is moved outside the scan root concurrently, it can still be read through its open FD.
   * Scans are not atomic filesystem snapshots.
   * Logical size (`st_size`) and estimated allocated size (`st_blocks * 512`) are estimates, not exact reclaimable disk space (compression, reflinks, and snapshots can cause divergence).
+  * If a worker thread blocks inside an uninterruptible kernel filesystem syscall, joining the worker on exit waits until the syscall returns.
 
 ## Tests Requiring Elevated Privileges (Not Run)
 
-* `tests/scanner_robustness.rs::scan_continues_past_unreadable_subfolder_and_records_error` is `#[ignore]` and requires an unprivileged user so `chmod 000` denies `read_dir`.
+* `tests/scanner_robustness.rs::scan_continues_past_unreadable_subfolder_and_records_error` is `#[ignore]` and requires an unprivileged user so `chmod 000` denies `read_dir` (run via `cargo test --test scanner_robustness -- --ignored`).
 * Cross-filesystem mount and same-filesystem bind-mount (`EXDEV`) integration tests require `CAP_SYS_ADMIN` (`mount(2)`) and were not run.

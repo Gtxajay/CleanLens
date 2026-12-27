@@ -1,14 +1,40 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustix::fs::{
     AtFlags, CWD, Dir, FileType, Mode, OFlags, ResolveFlags, fstat, openat, openat2, statat,
 };
 use rustix::io::Errno;
+
+/// Logical and estimated allocated byte sizes for a single counted regular file,
+/// stored parallel to `ScanReport::files`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileSizes {
+    /// Estimated logical size in bytes (`st_size`).
+    pub logical_bytes: u64,
+    /// Estimated allocated size in bytes (`st_blocks * 512`).
+    pub allocated_bytes: u64,
+}
+
+/// Aggregated size and count summary for a visited directory, relative to the scan root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderSummary {
+    /// Directory path relative to the scan root (`""` for the root itself).
+    pub path: PathBuf,
+    /// Number of unique regular-file `(dev, ino)` identities in this folder's subtree.
+    pub file_count: u64,
+    /// Total estimated logical bytes in this folder's subtree.
+    pub logical_bytes: u64,
+    /// Total estimated allocated bytes (`st_blocks * 512`) in this folder's subtree.
+    pub allocated_bytes: u64,
+    /// `true` if this folder or any descendant hit a non-fatal error or skipped mount point.
+    pub incomplete: bool,
+}
 
 /// Size summary for a single counted regular file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +79,10 @@ pub struct ScanReport {
     pub largest_files: Vec<FileSizeEntry>,
     /// Paths of counted regular files, relative to the scan root, sorted deterministically.
     pub files: Vec<PathBuf>,
+    /// Per-file logical and allocated sizes, stored parallel to `files`.
+    pub file_sizes: Vec<FileSizes>,
+    /// Per-folder aggregated summaries for visited directories, sorted by relative path.
+    pub folders: Vec<FolderSummary>,
     /// Paths of skipped symlinks, relative to the scan root, sorted deterministically.
     pub skipped_symlinks: Vec<PathBuf>,
     /// Paths of skipped mount points (entries whose device ID differs from the scan root),
@@ -82,6 +112,8 @@ pub enum ScanError {
     Io { path: PathBuf, message: String },
     /// A counter overflowed `u64::MAX` while accumulating scan totals.
     Overflow(&'static str),
+    /// The scan was cancelled before completion.
+    Cancelled,
 }
 
 /// Maximum number of simultaneously retained open directory file descriptors
@@ -187,38 +219,97 @@ fn is_single_component_name(name: &std::ffi::OsStr) -> bool {
 /// Maximum number of retries after an initial `EAGAIN` (1 initial attempt + 3 retries = 4 calls total).
 pub const MAX_EAGAIN_RETRIES: usize = 3;
 
-fn retry_on_eagain<T, F>(mut op: F) -> Result<T, Errno>
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RetryError {
+    Errno(Errno),
+    Cancelled,
+}
+
+fn retry_on_eagain_cancellable<T, F>(
+    mut op: F,
+    cancel: Option<&AtomicBool>,
+) -> Result<T, RetryError>
 where
     F: FnMut() -> Result<T, Errno>,
 {
     let mut attempts = 0usize;
     loop {
+        if is_cancelled(cancel) {
+            return Err(RetryError::Cancelled);
+        }
         attempts += 1;
         match op() {
             Ok(val) => return Ok(val),
             Err(Errno::AGAIN) if attempts <= MAX_EAGAIN_RETRIES => continue,
-            Err(err) => return Err(err),
+            Err(err) => return Err(RetryError::Errno(err)),
         }
     }
 }
 
-fn list_dir_children(dir_fd: &OwnedFd) -> Result<Vec<OsString>, Errno> {
-    let list_fd = retry_on_eagain(|| {
-        openat2(
-            dir_fd.as_fd(),
-            ".",
-            DIR_OPEN_FLAGS,
-            Mode::empty(),
-            TRAVERSAL_RESOLVE_FLAGS,
-        )
+#[cfg_attr(not(test), allow(dead_code))]
+fn retry_on_eagain<T, F>(op: F) -> Result<T, Errno>
+where
+    F: FnMut() -> Result<T, Errno>,
+{
+    retry_on_eagain_cancellable(op, None).map_err(|err| match err {
+        RetryError::Errno(errno) => errno,
+        RetryError::Cancelled => unreachable!("un-cancellable retry cannot be cancelled"),
+    })
+}
+
+enum ListDirError {
+    Errno(Errno),
+    Cancelled,
+}
+
+fn list_dir_children_cancellable(
+    dir_fd: &OwnedFd,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<OsString>, ListDirError> {
+    list_dir_children_cancellable_with_hook(dir_fd, cancel, None)
+}
+
+fn list_dir_children_cancellable_with_hook(
+    dir_fd: &OwnedFd,
+    cancel: Option<&AtomicBool>,
+    mut on_entry: Option<&mut dyn FnMut(&OsString)>,
+) -> Result<Vec<OsString>, ListDirError> {
+    if is_cancelled(cancel) {
+        return Err(ListDirError::Cancelled);
+    }
+    let list_fd = retry_on_eagain_cancellable(
+        || {
+            openat2(
+                dir_fd.as_fd(),
+                ".",
+                DIR_OPEN_FLAGS,
+                Mode::empty(),
+                TRAVERSAL_RESOLVE_FLAGS,
+            )
+        },
+        cancel,
+    )
+    .map_err(|err| match err {
+        RetryError::Errno(errno) => ListDirError::Errno(errno),
+        RetryError::Cancelled => ListDirError::Cancelled,
     })?;
-    let mut dir = Dir::new(list_fd)?;
+    let mut dir = Dir::new(list_fd).map_err(ListDirError::Errno)?;
     let mut children = Vec::new();
     for entry_res in &mut dir {
-        let entry = entry_res?;
+        if is_cancelled(cancel) {
+            return Err(ListDirError::Cancelled);
+        }
+        let entry = entry_res.map_err(ListDirError::Errno)?;
         let name = OsString::from(std::ffi::OsStr::from_bytes(entry.file_name().to_bytes()));
         if name == "." || name == ".." {
             continue;
+        }
+        if let Some(hook) = on_entry.as_deref_mut() {
+            hook(&name);
         }
         children.push(name);
     }
@@ -247,6 +338,157 @@ struct RegularFileCandidate {
     ino: u64,
     logical_bytes: u64,
     allocated_bytes: u64,
+}
+
+#[derive(Default)]
+struct FolderAccum {
+    file_count: u64,
+    logical_bytes: u64,
+    allocated_bytes: u64,
+    incomplete: bool,
+}
+
+fn largest_entry_order(
+    a_alloc: u64,
+    a_log: u64,
+    a_path: &Path,
+    b_alloc: u64,
+    b_log: u64,
+    b_path: &Path,
+) -> std::cmp::Ordering {
+    b_alloc
+        .cmp(&a_alloc)
+        .then_with(|| b_log.cmp(&a_log))
+        .then_with(|| a_path.cmp(b_path))
+}
+
+fn consider_largest_file(largest_files: &mut Vec<FileSizeEntry>, candidate: &RegularFileCandidate) {
+    const TOP_N: usize = 10;
+    let qualifies = if largest_files.len() < TOP_N {
+        true
+    } else if let Some(last) = largest_files.last() {
+        largest_entry_order(
+            candidate.allocated_bytes,
+            candidate.logical_bytes,
+            &candidate.rel_path,
+            last.allocated_bytes,
+            last.logical_bytes,
+            &last.path,
+        ) == std::cmp::Ordering::Less
+    } else {
+        false
+    };
+
+    if !qualifies {
+        return;
+    }
+
+    let entry = FileSizeEntry {
+        path: candidate.rel_path.clone(),
+        logical_bytes: candidate.logical_bytes,
+        allocated_bytes: candidate.allocated_bytes,
+    };
+    if largest_files.len() < TOP_N {
+        largest_files.push(entry);
+    } else if let Some(last) = largest_files.last_mut() {
+        *last = entry;
+    }
+    largest_files.sort_by(|a, b| {
+        largest_entry_order(
+            a.allocated_bytes,
+            a.logical_bytes,
+            &a.path,
+            b.allocated_bytes,
+            b.logical_bytes,
+            &b.path,
+        )
+    });
+}
+
+fn mark_ancestors_incomplete(folder_map: &mut BTreeMap<PathBuf, FolderAccum>, path: &Path) {
+    for ancestor in path.ancestors() {
+        if let Some(acc) = folder_map.get_mut(ancestor) {
+            acc.incomplete = true;
+        }
+    }
+}
+
+type AggregatedCandidates = (
+    u64,
+    u64,
+    u64,
+    u64,
+    Vec<PathBuf>,
+    Vec<FileSizes>,
+    Vec<FileSizeEntry>,
+);
+
+fn aggregate_candidates(
+    candidates: Vec<RegularFileCandidate>,
+    folder_map: &mut BTreeMap<PathBuf, FolderAccum>,
+    cancel: Option<&AtomicBool>,
+    mut on_candidate: Option<&mut dyn FnMut(&Path)>,
+) -> Result<AggregatedCandidates, ScanError> {
+    let mut file_count: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut allocated_bytes: u64 = 0;
+    let mut deduplicated_hard_links: u64 = 0;
+    let mut files: Vec<PathBuf> = Vec::with_capacity(candidates.len());
+    let mut file_sizes: Vec<FileSizes> = Vec::with_capacity(candidates.len());
+    let mut largest_files: Vec<FileSizeEntry> = Vec::with_capacity(10);
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+
+    for candidate in candidates {
+        if is_cancelled(cancel) {
+            return Err(ScanError::Cancelled);
+        }
+        if let Some(hook) = on_candidate.as_deref_mut() {
+            hook(&candidate.rel_path);
+        }
+        if seen_inodes.insert((candidate.dev, candidate.ino)) {
+            file_count = checked_add_u64(file_count, 1, "file_count")?;
+            total_bytes = checked_add_u64(total_bytes, candidate.logical_bytes, "total_bytes")?;
+            allocated_bytes = checked_add_u64(
+                allocated_bytes,
+                candidate.allocated_bytes,
+                "allocated_bytes",
+            )?;
+            for ancestor in candidate.rel_path.ancestors().skip(1) {
+                if let Some(acc) = folder_map.get_mut(ancestor) {
+                    acc.file_count = checked_add_u64(acc.file_count, 1, "folder.file_count")?;
+                    acc.logical_bytes = checked_add_u64(
+                        acc.logical_bytes,
+                        candidate.logical_bytes,
+                        "folder.logical_bytes",
+                    )?;
+                    acc.allocated_bytes = checked_add_u64(
+                        acc.allocated_bytes,
+                        candidate.allocated_bytes,
+                        "folder.allocated_bytes",
+                    )?;
+                }
+            }
+            consider_largest_file(&mut largest_files, &candidate);
+            file_sizes.push(FileSizes {
+                logical_bytes: candidate.logical_bytes,
+                allocated_bytes: candidate.allocated_bytes,
+            });
+            files.push(candidate.rel_path);
+        } else {
+            deduplicated_hard_links =
+                checked_add_u64(deduplicated_hard_links, 1, "deduplicated_hard_links")?;
+        }
+    }
+
+    Ok((
+        file_count,
+        total_bytes,
+        allocated_bytes,
+        deduplicated_hard_links,
+        files,
+        file_sizes,
+        largest_files,
+    ))
 }
 
 /// Scan `root` using descriptor-relative `openat2` traversal without following symbolic links.
@@ -300,7 +542,27 @@ pub fn scan_dir(root: &Path) -> Result<ScanReport, ScanError> {
     }
     #[cfg(not(test))]
     {
-        scan_dir_impl(root)
+        scan_dir_impl(root, None)
+    }
+}
+
+/// Scan `root` using descriptor-relative `openat2` traversal, cancelling promptly
+/// when `cancel` is set to `true`.
+pub fn scan_dir_cancellable(root: &Path, cancel: &AtomicBool) -> Result<ScanReport, ScanError> {
+    #[cfg(test)]
+    {
+        let mut hooks = TestHooks {
+            on_before_stat: &mut |_| {},
+            on_before_dir_open: &mut |_| {},
+            inject_openat2_err: &mut |_, _| None,
+            live_dir_fds: 0,
+            peak_dir_fds: 0,
+        };
+        scan_dir_core_impl(root, Some(cancel), Some(&mut hooks))
+    }
+    #[cfg(not(test))]
+    {
+        scan_dir_impl(root, Some(cancel))
     }
 }
 
@@ -325,18 +587,37 @@ where
 }
 
 #[cfg(not(test))]
-fn scan_dir_impl(root: &Path) -> Result<ScanReport, ScanError> {
-    scan_dir_core(root)
+fn scan_dir_impl(root: &Path, cancel: Option<&AtomicBool>) -> Result<ScanReport, ScanError> {
+    scan_dir_core_impl(root, cancel)
 }
 
-fn scan_dir_core(
+#[cfg(test)]
+fn scan_dir_core(root: &Path, hooks: Option<&mut TestHooks<'_>>) -> Result<ScanReport, ScanError> {
+    scan_dir_core_impl(root, None, hooks)
+}
+
+fn scan_dir_core_impl(
     root: &Path,
+    cancel: Option<&AtomicBool>,
     #[cfg(test)] mut hooks: Option<&mut TestHooks<'_>>,
 ) -> Result<ScanReport, ScanError> {
+    if is_cancelled(cancel) {
+        return Err(ScanError::Cancelled);
+    }
+
     let (root_fd, root_dev) = open_root_fd(root)?;
     #[cfg(test)]
     if let Some(h) = hooks.as_deref_mut() {
         h.record_dir_open();
+    }
+
+    if is_cancelled(cancel) {
+        drop(root_fd);
+        #[cfg(test)]
+        if let Some(h) = hooks.as_deref_mut() {
+            h.record_dir_close();
+        }
+        return Err(ScanError::Cancelled);
     }
 
     if let Err(err) = probe_openat2_capability(root, &root_fd) {
@@ -348,9 +629,17 @@ fn scan_dir_core(
         return Err(err);
     }
 
-    let root_children = match list_dir_children(&root_fd) {
+    let root_children = match list_dir_children_cancellable(&root_fd, cancel) {
         Ok(c) => c,
-        Err(Errno::NOSYS) => {
+        Err(ListDirError::Cancelled) => {
+            drop(root_fd);
+            #[cfg(test)]
+            if let Some(h) = hooks.as_deref_mut() {
+                h.record_dir_close();
+            }
+            return Err(ScanError::Cancelled);
+        }
+        Err(ListDirError::Errno(Errno::NOSYS)) => {
             drop(root_fd);
             #[cfg(test)]
             if let Some(h) = hooks.as_deref_mut() {
@@ -361,7 +650,7 @@ fn scan_dir_core(
                 message: "required openat2 capability unavailable (ENOSYS)".to_string(),
             });
         }
-        Err(err) => {
+        Err(ListDirError::Errno(err)) => {
             drop(root_fd);
             #[cfg(test)]
             if let Some(h) = hooks.as_deref_mut() {
@@ -375,6 +664,8 @@ fn scan_dir_core(
     };
 
     let mut candidates: Vec<RegularFileCandidate> = Vec::new();
+    let mut folder_map: BTreeMap<PathBuf, FolderAccum> = BTreeMap::new();
+    folder_map.insert(PathBuf::new(), FolderAccum::default());
     let mut skipped_symlinks: Vec<PathBuf> = Vec::new();
     let mut skipped_mount_points: Vec<PathBuf> = Vec::new();
     let mut errors: Vec<ScanEntryError> = Vec::new();
@@ -386,6 +677,16 @@ fn scan_dir_core(
     }];
 
     while !stack.is_empty() {
+        if is_cancelled(cancel) {
+            #[cfg(test)]
+            if let Some(h) = hooks.as_deref_mut() {
+                while !stack.is_empty() {
+                    stack.pop();
+                    h.record_dir_close();
+                }
+            }
+            return Err(ScanError::Cancelled);
+        }
         let stack_len = stack.len();
         let top = stack.last_mut().expect("stack is non-empty");
         let Some(child_name) = top.children.pop() else {
@@ -411,23 +712,36 @@ fn scan_dir_core(
             (h.on_before_stat)(&rel_path);
         }
 
-        let entry_fd = match retry_on_eagain(|| {
-            #[cfg(test)]
-            if let Some(h) = hooks.as_deref_mut()
-                && let Some(injected) = (h.inject_openat2_err)(&rel_path, "entry_meta")
-            {
-                return Err(injected);
-            }
-            openat2(
-                top.dir_fd.as_fd(),
-                &child_name,
-                ENTRY_META_OPEN_FLAGS,
-                Mode::empty(),
-                TRAVERSAL_RESOLVE_FLAGS,
-            )
-        }) {
+        let entry_fd = match retry_on_eagain_cancellable(
+            || {
+                #[cfg(test)]
+                if let Some(h) = hooks.as_deref_mut()
+                    && let Some(injected) = (h.inject_openat2_err)(&rel_path, "entry_meta")
+                {
+                    return Err(injected);
+                }
+                openat2(
+                    top.dir_fd.as_fd(),
+                    &child_name,
+                    ENTRY_META_OPEN_FLAGS,
+                    Mode::empty(),
+                    TRAVERSAL_RESOLVE_FLAGS,
+                )
+            },
+            cancel,
+        ) {
             Ok(fd) => fd,
-            Err(Errno::NOSYS) => {
+            Err(RetryError::Cancelled) => {
+                #[cfg(test)]
+                if let Some(h) = hooks.as_deref_mut() {
+                    while !stack.is_empty() {
+                        stack.pop();
+                        h.record_dir_close();
+                    }
+                }
+                return Err(ScanError::Cancelled);
+            }
+            Err(RetryError::Errno(Errno::NOSYS)) => {
                 #[cfg(test)]
                 if let Some(h) = hooks.as_deref_mut() {
                     while !stack.is_empty() {
@@ -440,18 +754,18 @@ fn scan_dir_core(
                     message: "required openat2 capability unavailable (ENOSYS)".to_string(),
                 });
             }
-            Err(Errno::LOOP) => {
+            Err(RetryError::Errno(Errno::LOOP)) => {
                 skipped_symlinks.push(rel_path);
                 continue;
             }
-            Err(Errno::XDEV) => {
+            Err(RetryError::Errno(Errno::XDEV)) => {
                 errors.push(ScanEntryError {
                     path: rel_path,
                     message: "mount or resolution-boundary violation (EXDEV)".to_string(),
                 });
                 continue;
             }
-            Err(err) => {
+            Err(RetryError::Errno(err)) => {
                 errors.push(ScanEntryError {
                     path: rel_path,
                     message: std::io::Error::from(err).to_string(),
@@ -524,23 +838,36 @@ fn scan_dir_core(
                 (h.on_before_dir_open)(&rel_path);
             }
 
-            let child_fd = match retry_on_eagain(|| {
-                #[cfg(test)]
-                if let Some(h) = hooks.as_deref_mut()
-                    && let Some(injected) = (h.inject_openat2_err)(&rel_path, "dir_open")
-                {
-                    return Err(injected);
-                }
-                openat2(
-                    top.dir_fd.as_fd(),
-                    &child_name,
-                    DIR_OPEN_FLAGS,
-                    Mode::empty(),
-                    TRAVERSAL_RESOLVE_FLAGS,
-                )
-            }) {
+            let child_fd = match retry_on_eagain_cancellable(
+                || {
+                    #[cfg(test)]
+                    if let Some(h) = hooks.as_deref_mut()
+                        && let Some(injected) = (h.inject_openat2_err)(&rel_path, "dir_open")
+                    {
+                        return Err(injected);
+                    }
+                    openat2(
+                        top.dir_fd.as_fd(),
+                        &child_name,
+                        DIR_OPEN_FLAGS,
+                        Mode::empty(),
+                        TRAVERSAL_RESOLVE_FLAGS,
+                    )
+                },
+                cancel,
+            ) {
                 Ok(fd) => fd,
-                Err(Errno::NOSYS) => {
+                Err(RetryError::Cancelled) => {
+                    #[cfg(test)]
+                    if let Some(h) = hooks.as_deref_mut() {
+                        while !stack.is_empty() {
+                            stack.pop();
+                            h.record_dir_close();
+                        }
+                    }
+                    return Err(ScanError::Cancelled);
+                }
+                Err(RetryError::Errno(Errno::NOSYS)) => {
                     #[cfg(test)]
                     if let Some(h) = hooks.as_deref_mut() {
                         while !stack.is_empty() {
@@ -553,25 +880,25 @@ fn scan_dir_core(
                         message: "required openat2 capability unavailable (ENOSYS)".to_string(),
                     });
                 }
-                Err(Errno::LOOP) => {
+                Err(RetryError::Errno(Errno::LOOP)) => {
                     skipped_symlinks.push(rel_path);
                     continue;
                 }
-                Err(Errno::XDEV) => {
+                Err(RetryError::Errno(Errno::XDEV)) => {
                     errors.push(ScanEntryError {
                         path: rel_path,
                         message: "mount or resolution-boundary violation (EXDEV)".to_string(),
                     });
                     continue;
                 }
-                Err(Errno::NOTDIR) => {
+                Err(RetryError::Errno(Errno::NOTDIR)) => {
                     errors.push(ScanEntryError {
                         path: rel_path,
                         message: std::io::Error::from(Errno::NOTDIR).to_string(),
                     });
                     continue;
                 }
-                Err(err) => {
+                Err(RetryError::Errno(err)) => {
                     errors.push(ScanEntryError {
                         path: rel_path,
                         message: std::io::Error::from(err).to_string(),
@@ -606,9 +933,20 @@ fn scan_dir_core(
                 continue;
             }
 
-            let child_children = match list_dir_children(&child_fd) {
+            let child_children = match list_dir_children_cancellable(&child_fd, cancel) {
                 Ok(children) => children,
-                Err(Errno::NOSYS) => {
+                Err(ListDirError::Cancelled) => {
+                    drop(child_fd);
+                    #[cfg(test)]
+                    if let Some(h) = hooks.as_deref_mut() {
+                        while !stack.is_empty() {
+                            stack.pop();
+                            h.record_dir_close();
+                        }
+                    }
+                    return Err(ScanError::Cancelled);
+                }
+                Err(ListDirError::Errno(Errno::NOSYS)) => {
                     drop(child_fd);
                     #[cfg(test)]
                     if let Some(h) = hooks.as_deref_mut() {
@@ -622,7 +960,7 @@ fn scan_dir_core(
                         message: "required openat2 capability unavailable (ENOSYS)".to_string(),
                     });
                 }
-                Err(err) => {
+                Err(ListDirError::Errno(err)) => {
                     drop(child_fd);
                     errors.push(ScanEntryError {
                         path: rel_path,
@@ -637,6 +975,7 @@ fn scan_dir_core(
                 h.record_dir_open();
             }
 
+            folder_map.entry(rel_path.clone()).or_default();
             stack.push(DirFrame {
                 dir_fd: child_fd,
                 rel_dir: rel_path,
@@ -647,42 +986,33 @@ fn scan_dir_core(
 
     candidates.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-    let mut file_count: u64 = 0;
-    let mut total_bytes: u64 = 0;
-    let mut allocated_bytes: u64 = 0;
-    let mut deduplicated_hard_links: u64 = 0;
-    let mut files: Vec<PathBuf> = Vec::with_capacity(candidates.len());
-    let mut largest_files: Vec<FileSizeEntry> = Vec::with_capacity(candidates.len());
-    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let (
+        file_count,
+        total_bytes,
+        allocated_bytes,
+        deduplicated_hard_links,
+        files,
+        file_sizes,
+        largest_files,
+    ) = aggregate_candidates(candidates, &mut folder_map, cancel, None)?;
 
-    for candidate in candidates {
-        if seen_inodes.insert((candidate.dev, candidate.ino)) {
-            file_count = checked_add_u64(file_count, 1, "file_count")?;
-            total_bytes = checked_add_u64(total_bytes, candidate.logical_bytes, "total_bytes")?;
-            allocated_bytes = checked_add_u64(
-                allocated_bytes,
-                candidate.allocated_bytes,
-                "allocated_bytes",
-            )?;
-            files.push(candidate.rel_path.clone());
-            largest_files.push(FileSizeEntry {
-                path: candidate.rel_path,
-                logical_bytes: candidate.logical_bytes,
-                allocated_bytes: candidate.allocated_bytes,
-            });
-        } else {
-            deduplicated_hard_links =
-                checked_add_u64(deduplicated_hard_links, 1, "deduplicated_hard_links")?;
-        }
+    for err in &errors {
+        mark_ancestors_incomplete(&mut folder_map, &err.path);
+    }
+    for mnt in &skipped_mount_points {
+        mark_ancestors_incomplete(&mut folder_map, mnt);
     }
 
-    largest_files.sort_by(|a, b| {
-        b.allocated_bytes
-            .cmp(&a.allocated_bytes)
-            .then_with(|| b.logical_bytes.cmp(&a.logical_bytes))
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    largest_files.truncate(10);
+    let folders: Vec<FolderSummary> = folder_map
+        .into_iter()
+        .map(|(path, acc)| FolderSummary {
+            path,
+            file_count: acc.file_count,
+            logical_bytes: acc.logical_bytes,
+            allocated_bytes: acc.allocated_bytes,
+            incomplete: acc.incomplete,
+        })
+        .collect();
 
     skipped_symlinks.sort();
     skipped_mount_points.sort();
@@ -695,6 +1025,8 @@ fn scan_dir_core(
         deduplicated_hard_links,
         largest_files,
         files,
+        file_sizes,
+        folders,
         skipped_symlinks,
         skipped_mount_points,
         errors,
@@ -968,7 +1300,7 @@ mod tests {
 
         assert!(report.is_incomplete());
         assert_eq!(report.file_count, 1);
-        assert_eq!(report.files, vec![expected_ok_rel]);
+        assert_eq!(report.files, vec![expected_ok_rel.clone()]);
         assert!(
             report
                 .errors
@@ -976,6 +1308,25 @@ mod tests {
                 .any(|e| e.message.contains("retained FD limit")),
             "expected retained FD limit error, got: {:?}",
             report.errors
+        );
+
+        let deepest_visited = expected_ok_rel.parent().expect("parent of ok.txt");
+        let unopened_child = deepest_visited.join(format!("d{}", MAX_OPEN_DIR_FDS - 2));
+        let root_folder = report
+            .folders
+            .iter()
+            .find(|f| f.path == Path::new(""))
+            .expect("root folder summary");
+        assert!(root_folder.incomplete);
+        let deepest_folder = report
+            .folders
+            .iter()
+            .find(|f| f.path == deepest_visited)
+            .expect("deepest visited folder summary");
+        assert!(deepest_folder.incomplete);
+        assert!(
+            !report.folders.iter().any(|f| f.path == unopened_child),
+            "unopened child directory must not have a fabricated summary"
         );
     }
 
@@ -1449,5 +1800,293 @@ mod tests {
             hooks.peak_dir_fds,
             MAX_OPEN_DIR_FDS
         );
+    }
+
+    #[test]
+    fn m8_1_file_sizes_align_with_files_and_nested_folders_aggregate_with_hard_links() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m8_1_agg_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+
+        fs::create_dir_all(base.join("sub/deep")).expect("create sub/deep");
+        fs::create_dir(base.join("empty_dir")).expect("create empty_dir");
+
+        let a = base.join("a.txt");
+        fs::write(&a, b"hello").expect("write a.txt");
+        fs::hard_link(&a, base.join("sub/a_link.txt")).expect("hard link a.txt");
+        fs::write(base.join("sub/deep/c.bin"), b"1234567890").expect("write c.bin");
+
+        let report = scan_dir(&base).expect("scan nested fixture");
+
+        assert_eq!(report.files.len(), report.file_sizes.len());
+        assert_eq!(
+            report.files,
+            vec![PathBuf::from("a.txt"), PathBuf::from("sub/deep/c.bin")]
+        );
+        assert_eq!(report.file_sizes[0].logical_bytes, 5);
+        assert_eq!(report.file_sizes[1].logical_bytes, 10);
+        assert_eq!(report.deduplicated_hard_links, 1);
+
+        let find_folder = |p: &str| {
+            report
+                .folders
+                .iter()
+                .find(|f| f.path == Path::new(p))
+                .expect("folder summary present")
+        };
+
+        let root_f = find_folder("");
+        assert_eq!(root_f.file_count, 2);
+        assert_eq!(root_f.logical_bytes, 15);
+        assert_eq!(root_f.allocated_bytes, report.allocated_bytes);
+        assert!(!root_f.incomplete);
+
+        let sub_f = find_folder("sub");
+        assert_eq!(sub_f.file_count, 1);
+        assert_eq!(sub_f.logical_bytes, 10);
+        assert!(!sub_f.incomplete);
+
+        let deep_f = find_folder("sub/deep");
+        assert_eq!(deep_f.file_count, 1);
+        assert_eq!(deep_f.logical_bytes, 10);
+        assert!(!deep_f.incomplete);
+
+        let empty_f = find_folder("empty_dir");
+        assert_eq!(empty_f.file_count, 0);
+        assert_eq!(empty_f.logical_bytes, 0);
+        assert_eq!(empty_f.allocated_bytes, 0);
+        assert!(!empty_f.incomplete);
+    }
+
+    #[test]
+    fn m8_1_incomplete_propagates_to_ancestors_without_fabricating_unopened_folders() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m8_1_inc_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+
+        fs::create_dir_all(base.join("branch_ok")).expect("create branch_ok");
+        fs::create_dir_all(base.join("branch_err/unopened_sub")).expect("create branch_err");
+        fs::write(base.join("branch_ok/ok.txt"), b"ok").expect("write ok.txt");
+
+        let mut hooks = TestHooks {
+            on_before_stat: &mut |_| {},
+            on_before_dir_open: &mut |_| {},
+            inject_openat2_err: &mut |rel, stage| {
+                if rel == Path::new("branch_err/unopened_sub") && stage == "dir_open" {
+                    Some(Errno::PERM)
+                } else {
+                    None
+                }
+            },
+            live_dir_fds: 0,
+            peak_dir_fds: 0,
+        };
+
+        let report = scan_dir_core(&base, Some(&mut hooks)).expect("scan with child EPERM");
+        assert!(report.is_incomplete());
+
+        // Unopened directory must NOT have a fabricated FolderSummary.
+        assert!(
+            !report
+                .folders
+                .iter()
+                .any(|f| f.path == Path::new("branch_err/unopened_sub"))
+        );
+
+        let root_f = report
+            .folders
+            .iter()
+            .find(|f| f.path == Path::new(""))
+            .unwrap();
+        assert!(root_f.incomplete);
+
+        let err_parent = report
+            .folders
+            .iter()
+            .find(|f| f.path == Path::new("branch_err"))
+            .unwrap();
+        assert!(err_parent.incomplete);
+
+        let ok_branch = report
+            .folders
+            .iter()
+            .find(|f| f.path == Path::new("branch_ok"))
+            .unwrap();
+        assert!(!ok_branch.incomplete);
+        assert_eq!(ok_branch.file_count, 1);
+    }
+
+    #[test]
+    fn m8_2_3_cancel_before_scan_begins_returns_cancelled() {
+        use std::fs;
+        use std::sync::atomic::AtomicU64;
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m8_2_3_pre_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+        fs::write(base.join("a.txt"), b"hello").expect("write a.txt");
+
+        let cancel = AtomicBool::new(true);
+        let res = scan_dir_cancellable(&base, &cancel);
+        assert_eq!(res, Err(ScanError::Cancelled));
+    }
+
+    #[test]
+    fn m8_2_3_cancel_during_controlled_traversal_drops_all_fds() {
+        use std::fs;
+        use std::sync::atomic::AtomicU64;
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m8_2_3_mid_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+        fs::create_dir(base.join("sub")).expect("create sub");
+        fs::write(base.join("sub/file.txt"), b"data").expect("write file.txt");
+
+        let cancel = AtomicBool::new(false);
+        let mut hook_triggered = false;
+        let (res, live_dir_fds) = {
+            let mut hooks = TestHooks {
+                on_before_stat: &mut |rel| {
+                    if rel == Path::new("sub/file.txt") {
+                        hook_triggered = true;
+                        cancel.store(true, Ordering::Release);
+                    }
+                },
+                on_before_dir_open: &mut |_| {},
+                inject_openat2_err: &mut |_, _| None,
+                live_dir_fds: 0,
+                peak_dir_fds: 0,
+            };
+
+            let res = scan_dir_core_impl(&base, Some(&cancel), Some(&mut hooks));
+            (res, hooks.live_dir_fds)
+        };
+        assert_eq!(res, Err(ScanError::Cancelled));
+        assert!(hook_triggered, "traversal should have reached sub/file.txt");
+        assert_eq!(
+            live_dir_fds, 0,
+            "all retained directory FDs must be dropped on cancellation"
+        );
+    }
+
+    #[test]
+    fn m8_2_3_cancel_stops_eagain_retry_loop() {
+        let cancel = AtomicBool::new(false);
+        let mut calls = 0usize;
+        let res: Result<(), RetryError> = retry_on_eagain_cancellable(
+            || {
+                calls += 1;
+                cancel.store(true, Ordering::Release);
+                Err(Errno::AGAIN)
+            },
+            Some(&cancel),
+        );
+        assert_eq!(res, Err(RetryError::Cancelled));
+        assert_eq!(calls, 1, "should stop retrying immediately once cancelled");
+    }
+
+    #[test]
+    fn m8_2_9_cancel_during_dir_iteration() {
+        use std::fs;
+        use std::sync::atomic::AtomicU64;
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m8_2_9_list_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+        for i in 0..5 {
+            fs::write(base.join(format!("f{i}.txt")), b"x").expect("write file");
+        }
+
+        let (root_fd, _) = open_root_fd(&base).expect("open root");
+        let cancel = AtomicBool::new(false);
+        let mut seen = 0usize;
+        let mut hook = |_name: &OsString| {
+            seen += 1;
+            cancel.store(true, Ordering::Release);
+        };
+        let res = list_dir_children_cancellable_with_hook(&root_fd, Some(&cancel), Some(&mut hook));
+        assert!(matches!(res, Err(ListDirError::Cancelled)));
+        assert_eq!(seen, 1, "iteration must stop after cancellation");
+    }
+
+    #[test]
+    fn m8_2_9_cancel_during_candidate_aggregation() {
+        let mut folder_map = BTreeMap::new();
+        folder_map.insert(PathBuf::new(), FolderAccum::default());
+        let candidates = (0..5)
+            .map(|i| RegularFileCandidate {
+                rel_path: PathBuf::from(format!("f{i}.txt")),
+                dev: 1,
+                ino: i + 1,
+                logical_bytes: 10,
+                allocated_bytes: 4096,
+            })
+            .collect();
+
+        let cancel = AtomicBool::new(false);
+        let mut seen = 0usize;
+        let mut hook = |_path: &Path| {
+            seen += 1;
+            cancel.store(true, Ordering::Release);
+        };
+        let res = aggregate_candidates(candidates, &mut folder_map, Some(&cancel), Some(&mut hook));
+        assert_eq!(res, Err(ScanError::Cancelled));
+        assert_eq!(seen, 1, "aggregation must stop after cancellation");
     }
 }

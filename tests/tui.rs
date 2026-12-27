@@ -1,0 +1,1099 @@
+use std::path::{Path, PathBuf};
+
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+use cleanlens::scanner::{FileSizes, FolderSummary, ScanEntryError, ScanReport};
+use cleanlens::tui::{TuiApp, render_tui};
+
+fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+    let buf = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn tui_renders_empty_report_as_complete() {
+    let report = ScanReport {
+        file_count: 0,
+        total_bytes: 0,
+        allocated_bytes: 0,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![],
+        file_sizes: vec![],
+        folders: vec![FolderSummary {
+            path: PathBuf::new(),
+            file_count: 0,
+            logical_bytes: 0,
+            allocated_bytes: 0,
+            incomplete: false,
+        }],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+
+    let app = TuiApp::new(Path::new("/tmp/empty"), report);
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw empty report");
+
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Status: COMPLETE"));
+    assert!(text.contains("Files (unique inodes): 0"));
+    assert!(text.contains("Estimated logical size: 0 bytes"));
+    assert!(text.contains("Estimated allocated size: 0 bytes"));
+    assert!(!text.contains("INCOMPLETE"));
+}
+
+#[test]
+fn tui_renders_complete_report_totals() {
+    let report = ScanReport {
+        file_count: 2,
+        total_bytes: 15,
+        allocated_bytes: 8192,
+        deduplicated_hard_links: 1,
+        largest_files: vec![],
+        files: vec![PathBuf::from("a.txt"), PathBuf::from("b.bin")],
+        file_sizes: vec![
+            FileSizes {
+                logical_bytes: 5,
+                allocated_bytes: 4096,
+            },
+            FileSizes {
+                logical_bytes: 10,
+                allocated_bytes: 4096,
+            },
+        ],
+        folders: vec![FolderSummary {
+            path: PathBuf::new(),
+            file_count: 2,
+            logical_bytes: 15,
+            allocated_bytes: 8192,
+            incomplete: false,
+        }],
+        skipped_symlinks: vec![PathBuf::from("link")],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+
+    let app = TuiApp::new(Path::new("/tmp/complete"), report);
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw complete report");
+
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Status: COMPLETE"));
+    assert!(text.contains("Files (unique inodes): 2"));
+    assert!(text.contains("Deduplicated hard links: 1"));
+    assert!(text.contains("Estimated logical size: 15 bytes"));
+    assert!(text.contains("Estimated allocated size: 8192 bytes"));
+    assert!(text.contains("Skipped symlinks: 1"));
+}
+
+#[test]
+fn tui_renders_incomplete_report_and_escapes_hostile_text() {
+    let report = ScanReport {
+        file_count: 1,
+        total_bytes: 5,
+        allocated_bytes: 4096,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![PathBuf::from("ok.txt")],
+        file_sizes: vec![FileSizes {
+            logical_bytes: 5,
+            allocated_bytes: 4096,
+        }],
+        folders: vec![FolderSummary {
+            path: PathBuf::new(),
+            file_count: 1,
+            logical_bytes: 5,
+            allocated_bytes: 4096,
+            incomplete: true,
+        }],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![PathBuf::from("mnt\u{1b}[31m")],
+        errors: vec![ScanEntryError {
+            path: PathBuf::from("bad\u{202e}dir"),
+            message: "Permission denied\x1b[2J".to_string(),
+        }],
+    };
+
+    let app = TuiApp::new(Path::new("/tmp/hostile\u{1b}[32m"), report);
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw incomplete report");
+
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Status: INCOMPLETE / PARTIAL"));
+    assert!(text.contains("Skipped mount points: 1"));
+    assert!(text.contains("Non-fatal errors: 1"));
+    assert!(!text.contains('\u{1b}'));
+    assert!(!text.contains('\u{202e}'));
+}
+
+#[test]
+fn tui_renders_scanning_cancelled_and_fatal_error_states() {
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+
+    let scanning = TuiApp::scanning(Path::new("/tmp/scanning"));
+    terminal
+        .draw(|frame| render_tui(frame, &scanning))
+        .expect("draw scanning");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Status: SCANNING"));
+    assert!(text.contains("Scan in progress..."));
+
+    let cancelled = TuiApp::cancelled(Path::new("/tmp/cancelled"));
+    terminal
+        .draw(|frame| render_tui(frame, &cancelled))
+        .expect("draw cancelled");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Status: CANCELLED"));
+    assert!(text.contains("Scan cancelled by user."));
+
+    let fatal = TuiApp::fatal_error(Path::new("/tmp/fatal"), "bad\x1b[31merror\u{202e}");
+    terminal
+        .draw(|frame| render_tui(frame, &fatal))
+        .expect("draw fatal");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Status: FATAL ERROR"));
+    assert!(!text.contains('\u{1b}'));
+    assert!(!text.contains('\u{202e}'));
+}
+
+#[test]
+fn tui_worker_completes_scan_and_exits_zero_on_q() {
+    use std::fs;
+    use std::process::ExitCode;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    use cleanlens::tui::run_tui_with_backend;
+
+    struct LocalGuard(PathBuf);
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("cl_m8_2_3_tui_ok_{pid}_{seq}"));
+    fs::create_dir(&base).expect("create temp base");
+    let _guard = LocalGuard(base.clone());
+    fs::write(base.join("alpha.txt"), b"12345").expect("write alpha");
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+    let start = std::time::Instant::now();
+    let max_wait = std::time::Duration::from_millis(200);
+    let res = run_tui_with_backend(&base, &mut terminal, |_| {
+        if start.elapsed() >= max_wait {
+            Ok(Some(Event::Key(KeyEvent::new(
+                KeyCode::Char('q'),
+                KeyModifiers::NONE,
+            ))))
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok(None)
+        }
+    });
+
+    assert_eq!(res.expect("tui ok"), ExitCode::SUCCESS);
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Status: COMPLETE"));
+    assert!(text.contains("Files (unique inodes): 1"));
+    assert!(text.contains("Estimated logical size: 5 bytes"));
+}
+
+#[test]
+fn tui_worker_propagates_fatal_error_and_exits_with_scan_error() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    use cleanlens::scanner::ScanError;
+    use cleanlens::tui::{TuiRunError, run_tui_with_backend};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let missing = std::env::temp_dir().join(format!("cl_m8_2_3_tui_missing_{pid}_{seq}"));
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+    let start = std::time::Instant::now();
+    let max_wait = std::time::Duration::from_millis(200);
+    let res = run_tui_with_backend(&missing, &mut terminal, |_| {
+        if start.elapsed() >= max_wait {
+            Ok(Some(Event::Key(KeyEvent::new(
+                KeyCode::Char('q'),
+                KeyModifiers::NONE,
+            ))))
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok(None)
+        }
+    });
+
+    assert!(matches!(res, Err(TuiRunError::Scan(ScanError::Io { .. }))));
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Status: FATAL ERROR"));
+}
+
+#[test]
+fn tui_cancels_with_ctrl_c_and_handles_poll_error_cleanly() {
+    use std::fs;
+    use std::io;
+    use std::process::ExitCode;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    use cleanlens::tui::{TuiRunError, run_tui_with_backend};
+
+    struct LocalGuard(PathBuf);
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("cl_m8_2_3_tui_cancel_{pid}_{seq}"));
+    fs::create_dir(&base).expect("create temp base");
+    let _guard = LocalGuard(base.clone());
+    fs::write(base.join("beta.txt"), b"abcdef").expect("write beta");
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+    let res = run_tui_with_backend(&base, &mut terminal, |_| {
+        Ok(Some(Event::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        ))))
+    });
+    assert_eq!(res.expect("ctrl-c exit"), ExitCode::SUCCESS);
+
+    let mut err_terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+    let err_res = run_tui_with_backend(&base, &mut err_terminal, |_| {
+        Err(io::Error::other("simulated poll failure"))
+    });
+    assert!(matches!(err_res, Err(TuiRunError::Terminal(_))));
+}
+
+#[test]
+fn tui_navigates_nested_folders_and_back_to_parent() {
+    use cleanlens::tui::BrowseEntry;
+
+    let report = ScanReport {
+        file_count: 2,
+        total_bytes: 300,
+        allocated_bytes: 12288,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![
+            PathBuf::from("alpha/nested/deep.bin"),
+            PathBuf::from("top.txt"),
+        ],
+        file_sizes: vec![
+            FileSizes {
+                logical_bytes: 250,
+                allocated_bytes: 8192,
+            },
+            FileSizes {
+                logical_bytes: 50,
+                allocated_bytes: 4096,
+            },
+        ],
+        folders: vec![
+            FolderSummary {
+                path: PathBuf::new(),
+                file_count: 2,
+                logical_bytes: 300,
+                allocated_bytes: 12288,
+                incomplete: false,
+            },
+            FolderSummary {
+                path: PathBuf::from("alpha"),
+                file_count: 1,
+                logical_bytes: 250,
+                allocated_bytes: 8192,
+                incomplete: false,
+            },
+            FolderSummary {
+                path: PathBuf::from("alpha/nested"),
+                file_count: 1,
+                logical_bytes: 250,
+                allocated_bytes: 8192,
+                incomplete: false,
+            },
+        ],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+
+    let mut app = TuiApp::new(Path::new("/tmp/nav"), report);
+    assert_eq!(app.browse.current_dir, Path::new(""));
+    assert_eq!(app.browse.entries.len(), 2);
+    // alpha (8192 alloc) should sort before top.txt (4096 alloc).
+    assert_eq!(app.browse.entries[0], BrowseEntry::Folder(1));
+
+    assert!(app.enter_selected());
+    assert_eq!(app.browse.current_dir, Path::new("alpha"));
+    assert_eq!(app.browse.entries, vec![BrowseEntry::Folder(2)]);
+
+    assert!(app.enter_selected());
+    assert_eq!(app.browse.current_dir, Path::new("alpha/nested"));
+    assert_eq!(app.browse.entries, vec![BrowseEntry::File(0)]);
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw nested folder");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Entries: alpha/nested"));
+    assert!(
+        text.contains(
+            "Current folder: files=1, est. logical=250 B, est. allocated=8192 B [COMPLETE]"
+        )
+    );
+    assert!(text.contains("deep.bin"));
+
+    assert!(app.go_parent());
+    assert_eq!(app.browse.current_dir, Path::new("alpha"));
+    assert_eq!(app.browse.selected, 0);
+
+    assert!(app.go_parent());
+    assert_eq!(app.browse.current_dir, Path::new(""));
+    assert_eq!(app.browse.selected, 0);
+    assert!(!app.go_parent());
+}
+
+#[test]
+fn tui_sorts_by_all_four_modes() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use cleanlens::tui::{BrowseEntry, SortMode};
+
+    let report = ScanReport {
+        file_count: 13,
+        total_bytes: 1600,
+        allocated_bytes: 28672,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![PathBuf::from("a_small_file.txt")],
+        file_sizes: vec![FileSizes {
+            logical_bytes: 1000,   // largest logical
+            allocated_bytes: 4096, // smallest allocated
+        }],
+        folders: vec![
+            FolderSummary {
+                path: PathBuf::new(),
+                file_count: 13,
+                logical_bytes: 1600,
+                allocated_bytes: 28672,
+                incomplete: false,
+            },
+            FolderSummary {
+                path: PathBuf::from("m_many"),
+                file_count: 10, // largest file count
+                logical_bytes: 100,
+                allocated_bytes: 8192,
+                incomplete: false,
+            },
+            FolderSummary {
+                path: PathBuf::from("z_big_alloc"),
+                file_count: 2,
+                logical_bytes: 500,
+                allocated_bytes: 16384, // largest allocated
+                incomplete: false,
+            },
+        ],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+
+    let mut app = TuiApp::new(Path::new("/tmp/sort"), report);
+
+    // Default: AllocatedBytes desc -> z_big_alloc, m_many, a_small_file.txt
+    assert_eq!(app.browse.sort_mode, SortMode::AllocatedBytes);
+    assert_eq!(
+        app.browse.entries,
+        vec![
+            BrowseEntry::Folder(2),
+            BrowseEntry::Folder(1),
+            BrowseEntry::File(0),
+        ]
+    );
+
+    // Press '2' -> LogicalBytes desc -> a_small_file.txt, z_big_alloc, m_many
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    assert_eq!(app.browse.sort_mode, SortMode::LogicalBytes);
+    assert_eq!(
+        app.browse.entries,
+        vec![
+            BrowseEntry::File(0),
+            BrowseEntry::Folder(2),
+            BrowseEntry::Folder(1),
+        ]
+    );
+
+    // Press '3' -> FileCount desc -> m_many, z_big_alloc, a_small_file.txt
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+    assert_eq!(app.browse.sort_mode, SortMode::FileCount);
+    assert_eq!(
+        app.browse.entries,
+        vec![
+            BrowseEntry::Folder(1),
+            BrowseEntry::Folder(2),
+            BrowseEntry::File(0),
+        ]
+    );
+
+    // Press '4' -> Name asc -> a_small_file.txt, m_many, z_big_alloc
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+    assert_eq!(app.browse.sort_mode, SortMode::Name);
+    assert_eq!(
+        app.browse.entries,
+        vec![
+            BrowseEntry::File(0),
+            BrowseEntry::Folder(1),
+            BrowseEntry::Folder(2),
+        ]
+    );
+
+    // Press 's' -> cycles back to AllocatedBytes
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    assert_eq!(app.browse.sort_mode, SortMode::AllocatedBytes);
+}
+
+#[test]
+fn tui_handles_empty_folder_and_incomplete_folder_indicator() {
+    let report = ScanReport {
+        file_count: 0,
+        total_bytes: 0,
+        allocated_bytes: 0,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![],
+        file_sizes: vec![],
+        folders: vec![
+            FolderSummary {
+                path: PathBuf::new(),
+                file_count: 0,
+                logical_bytes: 0,
+                allocated_bytes: 0,
+                incomplete: true,
+            },
+            FolderSummary {
+                path: PathBuf::from("empty_inc"),
+                file_count: 0,
+                logical_bytes: 0,
+                allocated_bytes: 0,
+                incomplete: true,
+            },
+        ],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![ScanEntryError {
+            path: PathBuf::from("empty_inc/locked"),
+            message: "Permission denied".to_string(),
+        }],
+    };
+
+    let mut app = TuiApp::new(Path::new("/tmp/empty_inc"), report);
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw root with incomplete folder");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("[DIR]  empty_inc/"));
+    assert!(text.contains("[INCOMPLETE]"));
+
+    assert!(app.enter_selected());
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw empty incomplete folder");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("(empty folder)"));
+    assert!(
+        text.contains("Current folder: files=0, est. logical=0 B, est. allocated=0 B [INCOMPLETE]")
+    );
+}
+
+#[test]
+fn tui_handles_legacy_v1_missing_folder_and_file_size_data() {
+    let report = ScanReport {
+        file_count: 2,
+        total_bytes: 120,
+        allocated_bytes: 8192,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![PathBuf::from("dir/a.txt"), PathBuf::from("b.txt")],
+        file_sizes: vec![], // missing V1 per-file sizes
+        folders: vec![],    // missing V1 folder summaries
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+
+    let mut app = TuiApp::new(Path::new("/tmp/v1"), report);
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw legacy v1 report");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Folder summaries: unavailable (legacy report data)"));
+    assert!(text.contains("dir/a.txt | alloc: n/a | log: n/a"));
+    assert!(text.contains("b.txt | alloc: n/a | log: n/a"));
+    assert!(!text.contains("[DIR]"));
+    assert!(!app.enter_selected());
+}
+
+#[test]
+fn tui_renders_large_list_with_bounded_viewport() {
+    let count = 5_000usize;
+    let mut files = Vec::with_capacity(count);
+    let mut file_sizes = Vec::with_capacity(count);
+    for i in 0..count {
+        files.push(PathBuf::from(format!("file_{i:05}.bin")));
+        file_sizes.push(FileSizes {
+            logical_bytes: i as u64,
+            allocated_bytes: (i as u64) * 512,
+        });
+    }
+
+    let report = ScanReport {
+        file_count: count as u64,
+        total_bytes: 0,
+        allocated_bytes: 0,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files,
+        file_sizes,
+        folders: vec![FolderSummary {
+            path: PathBuf::new(),
+            file_count: count as u64,
+            logical_bytes: 0,
+            allocated_bytes: 0,
+            incomplete: false,
+        }],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+
+    let mut app = TuiApp::new(Path::new("/tmp/large"), report);
+    assert_eq!(app.browse.entries.len(), count);
+    // Move selection to index 50 and verify viewport scrolls cleanly.
+    for _ in 0..50 {
+        app.select_next();
+    }
+    assert_eq!(app.browse.selected, 50);
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw large list");
+    let text = buffer_text(&terminal);
+    // Allocated bytes descending puts file_04999 at index 0, so index 50 is file_04949.
+    assert!(text.contains("> [FILE] file_04949.bin"));
+    // Entry 0 (file_04999) should be scrolled out of the bounded viewport.
+    assert!(!text.contains("file_04999.bin"));
+}
+
+#[test]
+fn tui_search_case_insensitive_matches_folders_and_files_and_clears() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use cleanlens::tui::BrowseEntry;
+
+    let report = ScanReport {
+        file_count: 3,
+        total_bytes: 300,
+        allocated_bytes: 12288,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![PathBuf::from("Query.txt"), PathBuf::from("other.bin")],
+        file_sizes: vec![
+            FileSizes {
+                logical_bytes: 100,
+                allocated_bytes: 4096,
+            },
+            FileSizes {
+                logical_bytes: 100,
+                allocated_bytes: 4096,
+            },
+        ],
+        folders: vec![
+            FolderSummary {
+                path: PathBuf::new(),
+                file_count: 3,
+                logical_bytes: 300,
+                allocated_bytes: 12288,
+                incomplete: false,
+            },
+            FolderSummary {
+                path: PathBuf::from("my_query_dir"),
+                file_count: 1,
+                logical_bytes: 100,
+                allocated_bytes: 4096,
+                incomplete: false,
+            },
+        ],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+
+    let mut app = TuiApp::new(Path::new("/tmp/search"), report);
+    assert_eq!(app.browse.entries.len(), 3);
+
+    // Enter search mode and type "QUx", Backspace 'x', type "ery" (case-insensitive, includes 'q').
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    assert!(app.browse.search_active);
+    for ch in ['Q', 'U', 'x'] {
+        app.handle_browse_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_browse_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    for ch in ['e', 'r', 'y'] {
+        app.handle_browse_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    assert_eq!(app.browse.search_query, "QUery");
+    assert_eq!(app.browse.entries.len(), 2);
+    assert!(app.browse.entries.contains(&BrowseEntry::Folder(1)));
+    assert!(app.browse.entries.contains(&BrowseEntry::File(0)));
+
+    // Enter keeps the query and exits search input mode.
+    app.handle_browse_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!app.browse.search_active);
+    assert_eq!(app.browse.search_query, "QUery");
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw filtered list");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("2 matches"));
+    assert!(text.contains("my_query_dir/"));
+    assert!(text.contains("Query.txt"));
+    assert!(!text.contains("other.bin"));
+
+    // Clear with 'c'.
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    assert!(app.browse.search_query.is_empty());
+    assert_eq!(app.browse.entries.len(), 3);
+
+    // Hostile query text is escaped and Esc in search mode clears without quitting.
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    app.set_search_query("x\u{1b}[31m");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw hostile query");
+    let text = buffer_text(&terminal);
+    assert!(!text.contains('\u{1b}'));
+    assert!(text.contains("0 matches"));
+    assert!(text.contains("(no matching entries)"));
+
+    app.handle_browse_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.browse.search_active);
+    assert!(app.browse.search_query.is_empty());
+    assert_eq!(app.browse.entries.len(), 3);
+}
+
+#[test]
+fn tui_search_clamps_selection_sorts_and_preserves_navigation() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use cleanlens::tui::BrowseEntry;
+
+    let report = ScanReport {
+        file_count: 7,
+        total_bytes: 1700,
+        allocated_bytes: 36864,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![
+            PathBuf::from("match_log.txt"),
+            PathBuf::from("match_dir/child.bin"),
+            PathBuf::from("skip.txt"),
+        ],
+        file_sizes: vec![
+            FileSizes {
+                logical_bytes: 1000,
+                allocated_bytes: 4096,
+            },
+            FileSizes {
+                logical_bytes: 500,
+                allocated_bytes: 16384,
+            },
+            FileSizes {
+                logical_bytes: 200,
+                allocated_bytes: 16384,
+            },
+        ],
+        folders: vec![
+            FolderSummary {
+                path: PathBuf::new(),
+                file_count: 7,
+                logical_bytes: 1700,
+                allocated_bytes: 36864,
+                incomplete: false,
+            },
+            FolderSummary {
+                path: PathBuf::from("match_dir"),
+                file_count: 5,
+                logical_bytes: 500,
+                allocated_bytes: 16384,
+                incomplete: false,
+            },
+        ],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+
+    let mut app = TuiApp::new(Path::new("/tmp/search_sort"), report);
+    app.select_next();
+    app.select_next();
+    assert_eq!(app.browse.selected, 2);
+
+    // Filtering down to 2 entries must clamp selection to valid index 1.
+    app.set_search_query("MATCH");
+    assert_eq!(app.browse.entries.len(), 2);
+    assert_eq!(app.browse.selected, 1);
+
+    // AllocatedBytes desc -> match_dir, match_log.txt
+    assert_eq!(
+        app.browse.entries,
+        vec![BrowseEntry::Folder(1), BrowseEntry::File(0)]
+    );
+
+    // LogicalBytes desc -> match_log.txt, match_dir
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    assert_eq!(
+        app.browse.entries,
+        vec![BrowseEntry::File(0), BrowseEntry::Folder(1)]
+    );
+
+    // FileCount desc -> match_dir, match_log.txt
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+    assert_eq!(
+        app.browse.entries,
+        vec![BrowseEntry::Folder(1), BrowseEntry::File(0)]
+    );
+
+    // Name asc -> match_dir, match_log.txt
+    app.handle_browse_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+    assert_eq!(
+        app.browse.entries,
+        vec![BrowseEntry::Folder(1), BrowseEntry::File(0)]
+    );
+
+    // Selecting and entering the matched folder clears the query and shows its child.
+    app.select_prev();
+    assert_eq!(app.browse.selected, 0);
+    assert!(app.enter_selected());
+    assert_eq!(app.browse.current_dir, Path::new("match_dir"));
+    assert!(app.browse.search_query.is_empty());
+    assert_eq!(app.browse.entries, vec![BrowseEntry::File(1)]);
+}
+
+#[test]
+fn tui_search_large_list_remains_bounded_in_viewport() {
+    let count = 5_000usize;
+    let mut files = Vec::with_capacity(count);
+    let mut file_sizes = Vec::with_capacity(count);
+    for i in 0..count {
+        let prefix = if i % 10 == 0 { "hit" } else { "miss" };
+        files.push(PathBuf::from(format!("{prefix}_{i:05}.bin")));
+        file_sizes.push(FileSizes {
+            logical_bytes: i as u64,
+            allocated_bytes: (i as u64) * 512,
+        });
+    }
+
+    let report = ScanReport {
+        file_count: count as u64,
+        total_bytes: 0,
+        allocated_bytes: 0,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files,
+        file_sizes,
+        folders: vec![FolderSummary {
+            path: PathBuf::new(),
+            file_count: count as u64,
+            logical_bytes: 0,
+            allocated_bytes: 0,
+            incomplete: false,
+        }],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+
+    let mut app = TuiApp::new(Path::new("/tmp/large_search"), report);
+    app.set_search_query("HIT");
+    assert_eq!(app.browse.entries.len(), 500);
+    for _ in 0..40 {
+        app.select_next();
+    }
+    assert_eq!(app.browse.selected, 40);
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw filtered large list");
+    let text = buffer_text(&terminal);
+    assert!(text.contains("500 matches"));
+    // Highest hit is hit_04990 (index 0); index 40 is hit_04590.
+    assert!(text.contains("> [FILE] hit_04590.bin"));
+    assert!(!text.contains("hit_04990.bin"));
+}
+
+fn find_text_cell(terminal: &Terminal<TestBackend>, needle: &str) -> Option<(u16, u16)> {
+    let buf = terminal.backend().buffer();
+    for y in 0..buf.area.height {
+        let mut row = String::new();
+        for x in 0..buf.area.width {
+            row.push_str(buf[(x, y)].symbol());
+        }
+        if let Some(pos) = row.find(needle) {
+            return Some((row[..pos].chars().count() as u16, y));
+        }
+    }
+    None
+}
+
+#[test]
+fn tui_styles_selected_entry_and_distinguishes_folders_from_files() {
+    use ratatui::style::{Color, Modifier};
+
+    let report = ScanReport {
+        file_count: 2,
+        total_bytes: 200,
+        allocated_bytes: 12288,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![PathBuf::from("file.txt"), PathBuf::from("sub/in.txt")],
+        file_sizes: vec![
+            FileSizes {
+                logical_bytes: 100,
+                allocated_bytes: 4096,
+            },
+            FileSizes {
+                logical_bytes: 100,
+                allocated_bytes: 8192,
+            },
+        ],
+        folders: vec![
+            FolderSummary {
+                path: PathBuf::new(),
+                file_count: 2,
+                logical_bytes: 200,
+                allocated_bytes: 12288,
+                incomplete: false,
+            },
+            FolderSummary {
+                path: PathBuf::from("sub"),
+                file_count: 1,
+                logical_bytes: 100,
+                allocated_bytes: 8192,
+                incomplete: false,
+            },
+        ],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+
+    let app = TuiApp::new(Path::new("/tmp/style"), report);
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw styled entries");
+
+    let buf = terminal.backend().buffer();
+    let (dir_x, dir_y) = find_text_cell(&terminal, "[DIR]").expect("find [DIR]");
+    let dir_cell = &buf[(dir_x, dir_y)];
+    assert_eq!(dir_cell.bg, Color::DarkGray);
+    assert!(dir_cell.modifier.contains(Modifier::BOLD));
+    assert_eq!(dir_cell.fg, Color::White);
+
+    let (file_x, file_y) = find_text_cell(&terminal, "[FILE]").expect("find [FILE]");
+    let file_cell = &buf[(file_x, file_y)];
+    assert_ne!(file_cell.bg, Color::DarkGray);
+    assert!(!file_cell.modifier.contains(Modifier::BOLD));
+}
+
+#[test]
+fn tui_styles_all_five_status_states() {
+    use ratatui::style::{Color, Modifier};
+
+    let make_report = |incomplete: bool| ScanReport {
+        file_count: 0,
+        total_bytes: 0,
+        allocated_bytes: 0,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![],
+        file_sizes: vec![],
+        folders: vec![FolderSummary {
+            path: PathBuf::new(),
+            file_count: 0,
+            logical_bytes: 0,
+            allocated_bytes: 0,
+            incomplete,
+        }],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: if incomplete {
+            vec![ScanEntryError {
+                path: PathBuf::from("err"),
+                message: "denied".to_string(),
+            }]
+        } else {
+            vec![]
+        },
+    };
+
+    let cases = [
+        (
+            TuiApp::new(Path::new("/tmp/ok"), make_report(false)),
+            "COMPLETE",
+            Color::Green,
+        ),
+        (
+            TuiApp::new(Path::new("/tmp/inc"), make_report(true)),
+            "INCOMPLETE / PARTIAL",
+            Color::Yellow,
+        ),
+        (
+            TuiApp::scanning(Path::new("/tmp/scan")),
+            "SCANNING",
+            Color::Cyan,
+        ),
+        (
+            TuiApp::cancelled(Path::new("/tmp/cancel")),
+            "CANCELLED",
+            Color::Magenta,
+        ),
+        (
+            TuiApp::fatal_error(Path::new("/tmp/fatal"), "boom"),
+            "FATAL ERROR",
+            Color::Red,
+        ),
+    ];
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+    for (app, label, expected_fg) in cases {
+        terminal
+            .draw(|frame| render_tui(frame, &app))
+            .expect("draw state");
+        let (x, y) = find_text_cell(&terminal, label).expect("find status label");
+        let cell = &terminal.backend().buffer()[(x, y)];
+        assert_eq!(cell.fg, expected_fg, "fg mismatch for {label}");
+        assert!(
+            cell.modifier.contains(Modifier::BOLD),
+            "bold expected for {label}"
+        );
+    }
+}
+
+#[test]
+fn tui_styles_search_mode_and_active_filter() {
+    use ratatui::style::Color;
+
+    let report = ScanReport {
+        file_count: 1,
+        total_bytes: 10,
+        allocated_bytes: 4096,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![PathBuf::from("alpha.txt")],
+        file_sizes: vec![FileSizes {
+            logical_bytes: 10,
+            allocated_bytes: 4096,
+        }],
+        folders: vec![FolderSummary {
+            path: PathBuf::new(),
+            file_count: 1,
+            logical_bytes: 10,
+            allocated_bytes: 4096,
+            incomplete: false,
+        }],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+
+    let mut app = TuiApp::new(Path::new("/tmp/search_style"), report);
+    app.start_search();
+    app.set_search_query("alp");
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw search active");
+    let (x, y) = find_text_cell(&terminal, "Filter:").expect("find Filter label");
+    assert_eq!(terminal.backend().buffer()[(x, y)].fg, Color::Yellow);
+
+    // Apply filter (search_active = false, search_query non-empty).
+    app.browse.search_active = false;
+    terminal
+        .draw(|frame| render_tui(frame, &app))
+        .expect("draw active filter");
+    let (x, y) = find_text_cell(&terminal, "Filter:").expect("find Filter label");
+    assert_eq!(terminal.backend().buffer()[(x, y)].fg, Color::Cyan);
+}
+
+#[test]
+fn tui_handles_narrow_terminals_without_panic() {
+    let report = ScanReport {
+        file_count: 1,
+        total_bytes: 42,
+        allocated_bytes: 4096,
+        deduplicated_hard_links: 0,
+        largest_files: vec![],
+        files: vec![PathBuf::from("very_long_filename_for_narrow_terminal.txt")],
+        file_sizes: vec![FileSizes {
+            logical_bytes: 42,
+            allocated_bytes: 4096,
+        }],
+        folders: vec![FolderSummary {
+            path: PathBuf::new(),
+            file_count: 1,
+            logical_bytes: 42,
+            allocated_bytes: 4096,
+            incomplete: false,
+        }],
+        skipped_symlinks: vec![],
+        skipped_mount_points: vec![],
+        errors: vec![],
+    };
+
+    let app = TuiApp::new(Path::new("/tmp/narrow"), report);
+    for (w, h) in [(30, 10), (15, 5)] {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("narrow terminal");
+        terminal
+            .draw(|frame| render_tui(frame, &app))
+            .expect("draw narrow terminal");
+    }
+}

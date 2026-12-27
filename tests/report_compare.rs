@@ -10,7 +10,7 @@ use cleanlens::report::{
     MAX_REPORT_INPUT_BYTES, REPORT_SCHEMA_VERSION, ReportError, SavedReport, compare_reports,
     read_report_file, write_report_exclusive,
 };
-use cleanlens::scanner::{MAX_OPEN_DIR_FDS, ScanEntryError, ScanReport};
+use cleanlens::scanner::{FileSizes, MAX_OPEN_DIR_FDS, ScanEntryError, ScanReport};
 use rustix::fs::{CWD, FileType, Mode, mknodat};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -49,6 +49,8 @@ fn serialization_handles_empty_and_incomplete_reports_and_rejects_invalid_inputs
         deduplicated_hard_links: 0,
         largest_files: vec![],
         files: vec![],
+        file_sizes: vec![],
+        folders: vec![],
         skipped_symlinks: vec![],
         skipped_mount_points: vec![],
         errors: vec![],
@@ -223,6 +225,17 @@ fn cli_compare_reports_deltas_warnings_and_rejects_bad_inputs() {
             deduplicated_hard_links: 0,
             largest_files: vec![],
             files: vec![PathBuf::from("keep.txt"), PathBuf::from("gone.txt")],
+            file_sizes: vec![
+                FileSizes {
+                    logical_bytes: 15,
+                    allocated_bytes: 4096,
+                },
+                FileSizes {
+                    logical_bytes: 15,
+                    allocated_bytes: 4096,
+                },
+            ],
+            folders: vec![],
             skipped_symlinks: vec![],
             skipped_mount_points: vec![],
             errors: vec![],
@@ -242,6 +255,21 @@ fn cli_compare_reports_deltas_warnings_and_rejects_bad_inputs() {
                 PathBuf::from("added_b.txt"),
                 PathBuf::from("keep.txt"),
             ],
+            file_sizes: vec![
+                FileSizes {
+                    logical_bytes: 20,
+                    allocated_bytes: 4096,
+                },
+                FileSizes {
+                    logical_bytes: 20,
+                    allocated_bytes: 4096,
+                },
+                FileSizes {
+                    logical_bytes: 15,
+                    allocated_bytes: 4096,
+                },
+            ],
+            folders: vec![],
             skipped_symlinks: vec![],
             skipped_mount_points: vec![],
             errors: vec![ScanEntryError {
@@ -412,4 +440,60 @@ fn cli_json_stdout_rejects_non_utf8_filename_with_exit_one() {
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
     assert!(!String::from_utf8_lossy(&out.stderr).is_empty());
+}
+
+#[test]
+fn cli_compare_works_between_v1_and_v2_reports() {
+    let temp = TempRootGuard::new();
+    let v1_path = temp.path().join("v1.json");
+    let v2_path = temp.path().join("v2.json");
+
+    let scan_root = temp.path().join("proj");
+    fs::create_dir(&scan_root).expect("create proj");
+    fs::write(scan_root.join("keep.txt"), b"hello").expect("write keep.txt");
+    fs::write(scan_root.join("added.txt"), b"world!!").expect("write added.txt");
+
+    let v1_json = format!(
+        r#"{{
+  "schema_version": 1,
+  "root": "{}",
+  "incomplete": false,
+  "file_count": 2,
+  "total_bytes": 10,
+  "allocated_bytes": 8192,
+  "deduplicated_hard_links": 0,
+  "largest_files": [],
+  "files": ["keep.txt", "removed.txt"],
+  "skipped_symlinks": [],
+  "skipped_mount_points": [],
+  "errors": []
+}}"#,
+        scan_root.display()
+    );
+    fs::write(&v1_path, v1_json).expect("write v1.json");
+
+    let bin = env!("CARGO_BIN_EXE_cleanlens");
+    let exp = Command::new(bin)
+        .arg("scan")
+        .arg(&scan_root)
+        .arg("--json-out")
+        .arg(&v2_path)
+        .output()
+        .expect("export v2 report");
+    assert_eq!(exp.status.code(), Some(0));
+
+    let cmp = Command::new(bin)
+        .arg("compare")
+        .arg(&v1_path)
+        .arg(&v2_path)
+        .output()
+        .expect("compare v1 and v2");
+    assert_eq!(cmp.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&cmp.stdout);
+    assert!(stdout.contains("Baseline files: 2"));
+    assert!(stdout.contains("Current files: 2"));
+    assert!(stdout.contains("File count change: 0"));
+    assert!(stdout.contains("Estimated logical size change: +2 bytes"));
+    assert!(stdout.contains("added.txt"));
+    assert!(stdout.contains("removed.txt"));
 }

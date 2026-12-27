@@ -14,10 +14,13 @@ use rustix::fs::{
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
-use crate::scanner::{FileSizeEntry, ScanEntryError, ScanReport};
+use crate::scanner::{FileSizeEntry, FileSizes, FolderSummary, ScanEntryError, ScanReport};
+
+/// Legacy v1 JSON report schema version.
+pub const REPORT_SCHEMA_VERSION_V1: u32 = 1;
 
 /// Current supported JSON report schema version.
-pub const REPORT_SCHEMA_VERSION: u32 = 1;
+pub const REPORT_SCHEMA_VERSION: u32 = 2;
 
 /// Maximum permitted size for a saved JSON report file (64 MiB).
 pub const MAX_REPORT_INPUT_BYTES: u64 = 64 * 1024 * 1024;
@@ -164,12 +167,68 @@ pub struct SavedScanEntryError {
     pub message: String,
 }
 
-/// Versioned JSON report envelope.
+/// Serialized per-file logical and allocated byte sizes (parallel to `files` in v2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedFileSizes {
+    pub logical_bytes: u64,
+    pub allocated_bytes: u64,
+}
+
+/// Serialized per-folder summary (v2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedFolderSummary {
+    pub path: String,
+    pub file_count: u64,
+    pub logical_bytes: u64,
+    pub allocated_bytes: u64,
+    pub incomplete: bool,
+}
+
+/// Version 1 JSON report envelope (strictly rejects unknown fields).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedReportV1 {
+    schema_version: u32,
+    root: String,
+    incomplete: bool,
+    file_count: u64,
+    total_bytes: u64,
+    allocated_bytes: u64,
+    deduplicated_hard_links: u64,
+    largest_files: Vec<SavedFileSizeEntry>,
+    files: Vec<String>,
+    skipped_symlinks: Vec<String>,
+    skipped_mount_points: Vec<String>,
+    errors: Vec<SavedScanEntryError>,
+}
+
+/// Version 2 JSON report envelope (strictly rejects unknown fields).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedReportV2 {
+    schema_version: u32,
+    root: String,
+    incomplete: bool,
+    file_count: u64,
+    total_bytes: u64,
+    allocated_bytes: u64,
+    deduplicated_hard_links: u64,
+    largest_files: Vec<SavedFileSizeEntry>,
+    files: Vec<String>,
+    file_sizes: Vec<SavedFileSizes>,
+    folders: Vec<SavedFolderSummary>,
+    skipped_symlinks: Vec<String>,
+    skipped_mount_points: Vec<String>,
+    errors: Vec<SavedScanEntryError>,
+}
+
+/// Versioned in-memory report supporting v1 deserialization and v2 serialization/deserialization.
 ///
 /// Paths must be valid UTF-8; non-UTF-8 paths are rejected explicitly rather than
 /// collapsed via lossy conversion.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedReport {
     pub schema_version: u32,
     pub root: String,
@@ -180,6 +239,10 @@ pub struct SavedReport {
     pub deduplicated_hard_links: u64,
     pub largest_files: Vec<SavedFileSizeEntry>,
     pub files: Vec<String>,
+    /// Present for schema v2 reports; `None` for legacy v1 reports.
+    pub file_sizes: Option<Vec<SavedFileSizes>>,
+    /// Present for schema v2 reports; `None` for legacy v1 reports.
+    pub folders: Option<Vec<SavedFolderSummary>>,
     pub skipped_symlinks: Vec<String>,
     pub skipped_mount_points: Vec<String>,
     pub errors: Vec<SavedScanEntryError>,
@@ -205,7 +268,7 @@ fn paths_to_utf8(paths: &[PathBuf], context: &'static str) -> Result<Vec<String>
 }
 
 fn check_version(found: u32) -> Result<(), ReportError> {
-    if found != REPORT_SCHEMA_VERSION {
+    if found != REPORT_SCHEMA_VERSION_V1 && found != REPORT_SCHEMA_VERSION {
         return Err(ReportError::UnsupportedSchemaVersion {
             found,
             expected: REPORT_SCHEMA_VERSION,
@@ -214,8 +277,50 @@ fn check_version(found: u32) -> Result<(), ReportError> {
     Ok(())
 }
 
+impl From<SavedReportV1> for SavedReport {
+    fn from(v1: SavedReportV1) -> Self {
+        Self {
+            schema_version: v1.schema_version,
+            root: v1.root,
+            incomplete: v1.incomplete,
+            file_count: v1.file_count,
+            total_bytes: v1.total_bytes,
+            allocated_bytes: v1.allocated_bytes,
+            deduplicated_hard_links: v1.deduplicated_hard_links,
+            largest_files: v1.largest_files,
+            files: v1.files,
+            file_sizes: None,
+            folders: None,
+            skipped_symlinks: v1.skipped_symlinks,
+            skipped_mount_points: v1.skipped_mount_points,
+            errors: v1.errors,
+        }
+    }
+}
+
+impl From<SavedReportV2> for SavedReport {
+    fn from(v2: SavedReportV2) -> Self {
+        Self {
+            schema_version: v2.schema_version,
+            root: v2.root,
+            incomplete: v2.incomplete,
+            file_count: v2.file_count,
+            total_bytes: v2.total_bytes,
+            allocated_bytes: v2.allocated_bytes,
+            deduplicated_hard_links: v2.deduplicated_hard_links,
+            largest_files: v2.largest_files,
+            files: v2.files,
+            file_sizes: Some(v2.file_sizes),
+            folders: Some(v2.folders),
+            skipped_symlinks: v2.skipped_symlinks,
+            skipped_mount_points: v2.skipped_mount_points,
+            errors: v2.errors,
+        }
+    }
+}
+
 impl SavedReport {
-    /// Convert a [`ScanReport`] and its root path into a versioned [`SavedReport`].
+    /// Convert a [`ScanReport`] and its root path into a version-2 [`SavedReport`].
     ///
     /// Rejects non-UTF-8 paths explicitly so distinct filesystem paths are never collapsed.
     pub fn from_scan_report(root: &Path, report: &ScanReport) -> Result<Self, ReportError> {
@@ -230,6 +335,38 @@ impl SavedReport {
                 path: path_to_utf8(path, "largest_files entry")?,
                 logical_bytes: *logical_bytes,
                 allocated_bytes: *allocated_bytes,
+            });
+        }
+
+        let file_sizes: Vec<SavedFileSizes> = report
+            .file_sizes
+            .iter()
+            .map(
+                |FileSizes {
+                     logical_bytes,
+                     allocated_bytes,
+                 }| SavedFileSizes {
+                    logical_bytes: *logical_bytes,
+                    allocated_bytes: *allocated_bytes,
+                },
+            )
+            .collect();
+
+        let mut folders = Vec::with_capacity(report.folders.len());
+        for FolderSummary {
+            path,
+            file_count,
+            logical_bytes,
+            allocated_bytes,
+            incomplete,
+        } in &report.folders
+        {
+            folders.push(SavedFolderSummary {
+                path: path_to_utf8(path, "folders entry")?,
+                file_count: *file_count,
+                logical_bytes: *logical_bytes,
+                allocated_bytes: *allocated_bytes,
+                incomplete: *incomplete,
             });
         }
 
@@ -251,6 +388,8 @@ impl SavedReport {
             deduplicated_hard_links: report.deduplicated_hard_links,
             largest_files,
             files: paths_to_utf8(&report.files, "files entry")?,
+            file_sizes: Some(file_sizes),
+            folders: Some(folders),
             skipped_symlinks: paths_to_utf8(&report.skipped_symlinks, "skipped_symlinks entry")?,
             skipped_mount_points: paths_to_utf8(
                 &report.skipped_mount_points,
@@ -262,12 +401,55 @@ impl SavedReport {
 
     /// Serialize this report to pretty-printed JSON.
     pub fn to_json_pretty(&self) -> Result<String, ReportError> {
-        serde_json::to_string_pretty(self).map_err(|err| ReportError::Json {
+        let map_err = |err: serde_json::Error| ReportError::Json {
             message: err.to_string(),
-        })
+        };
+        if self.schema_version == REPORT_SCHEMA_VERSION_V1 {
+            let v1 = SavedReportV1 {
+                schema_version: self.schema_version,
+                root: self.root.clone(),
+                incomplete: self.incomplete,
+                file_count: self.file_count,
+                total_bytes: self.total_bytes,
+                allocated_bytes: self.allocated_bytes,
+                deduplicated_hard_links: self.deduplicated_hard_links,
+                largest_files: self.largest_files.clone(),
+                files: self.files.clone(),
+                skipped_symlinks: self.skipped_symlinks.clone(),
+                skipped_mount_points: self.skipped_mount_points.clone(),
+                errors: self.errors.clone(),
+            };
+            serde_json::to_string_pretty(&v1).map_err(map_err)
+        } else {
+            let file_sizes = self
+                .file_sizes
+                .clone()
+                .ok_or_else(|| invalid("v2 report is missing file_sizes"))?;
+            let folders = self
+                .folders
+                .clone()
+                .ok_or_else(|| invalid("v2 report is missing folders"))?;
+            let v2 = SavedReportV2 {
+                schema_version: self.schema_version,
+                root: self.root.clone(),
+                incomplete: self.incomplete,
+                file_count: self.file_count,
+                total_bytes: self.total_bytes,
+                allocated_bytes: self.allocated_bytes,
+                deduplicated_hard_links: self.deduplicated_hard_links,
+                largest_files: self.largest_files.clone(),
+                files: self.files.clone(),
+                file_sizes,
+                folders,
+                skipped_symlinks: self.skipped_symlinks.clone(),
+                skipped_mount_points: self.skipped_mount_points.clone(),
+                errors: self.errors.clone(),
+            };
+            serde_json::to_string_pretty(&v2).map_err(map_err)
+        }
     }
 
-    /// Parse and validate a [`SavedReport`] from a JSON byte slice.
+    /// Parse and validate a [`SavedReport`] (v1 or v2) from a JSON byte slice.
     pub fn from_json_slice(bytes: &[u8], source_path: &Path) -> Result<Self, ReportError> {
         let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if len > MAX_REPORT_INPUT_BYTES {
@@ -282,7 +464,15 @@ impl SavedReport {
         };
         let header: SchemaHeader = serde_json::from_slice(bytes).map_err(json_error)?;
         check_version(header.schema_version)?;
-        let report: Self = serde_json::from_slice(bytes).map_err(json_error)?;
+        let report: Self = if header.schema_version == REPORT_SCHEMA_VERSION_V1 {
+            serde_json::from_slice::<SavedReportV1>(bytes)
+                .map_err(json_error)?
+                .into()
+        } else {
+            serde_json::from_slice::<SavedReportV2>(bytes)
+                .map_err(json_error)?
+                .into()
+        };
         report.validate()?;
         Ok(report)
     }
@@ -310,6 +500,7 @@ impl SavedReport {
         ensure_unique(&self.skipped_symlinks, "skipped_symlinks")?;
         ensure_unique(&self.skipped_mount_points, "skipped_mount_points")?;
         self.validate_largest(&files)?;
+        self.validate_v2_fields()?;
 
         let expected_incomplete = !self.errors.is_empty() || !self.skipped_mount_points.is_empty();
         if self.incomplete != expected_incomplete {
@@ -317,6 +508,70 @@ impl SavedReport {
                 "incomplete flag ({}) disagrees with errors/skipped_mount_points ({})",
                 self.incomplete, expected_incomplete
             )));
+        }
+        Ok(())
+    }
+
+    fn validate_v2_fields(&self) -> Result<(), ReportError> {
+        if self.schema_version == REPORT_SCHEMA_VERSION_V1 {
+            if self.file_sizes.is_some() || self.folders.is_some() {
+                return Err(invalid("v1 report must not carry v2 file_sizes or folders"));
+            }
+            return Ok(());
+        }
+
+        let file_sizes = self
+            .file_sizes
+            .as_ref()
+            .ok_or_else(|| invalid("v2 report is missing file_sizes"))?;
+        if file_sizes.len() != self.files.len() {
+            return Err(invalid(format!(
+                "file_sizes length ({}) does not match files length ({})",
+                file_sizes.len(),
+                self.files.len()
+            )));
+        }
+        let mut logical_sum = 0u64;
+        let mut allocated_sum = 0u64;
+        for sz in file_sizes {
+            logical_sum = logical_sum
+                .checked_add(sz.logical_bytes)
+                .ok_or_else(|| invalid("file_sizes logical sum overflow"))?;
+            allocated_sum = allocated_sum
+                .checked_add(sz.allocated_bytes)
+                .ok_or_else(|| invalid("file_sizes allocated sum overflow"))?;
+        }
+        if logical_sum != self.total_bytes || allocated_sum != self.allocated_bytes {
+            return Err(invalid("file_sizes sums do not match report totals"));
+        }
+
+        let folders = self
+            .folders
+            .as_ref()
+            .ok_or_else(|| invalid("v2 report is missing folders"))?;
+        let mut seen_folders = BTreeSet::new();
+        for folder in folders {
+            if !seen_folders.insert(folder.path.as_str()) {
+                return Err(invalid(format!(
+                    "duplicate path in folders: {}",
+                    folder.path
+                )));
+            }
+            if folder.file_count > self.file_count
+                || folder.logical_bytes > self.total_bytes
+                || folder.allocated_bytes > self.allocated_bytes
+            {
+                return Err(invalid(format!(
+                    "folder {} totals exceed report totals",
+                    folder.path
+                )));
+            }
+            if folder.incomplete && !self.incomplete {
+                return Err(invalid(format!(
+                    "folder {} is marked incomplete while overall report is complete",
+                    folder.path
+                )));
+            }
         }
         Ok(())
     }
@@ -873,6 +1128,23 @@ mod tests {
                 },
             ],
             files: vec![PathBuf::from("a.txt"), PathBuf::from("b.bin")],
+            file_sizes: vec![
+                FileSizes {
+                    logical_bytes: 5,
+                    allocated_bytes: 4096,
+                },
+                FileSizes {
+                    logical_bytes: 10,
+                    allocated_bytes: 4096,
+                },
+            ],
+            folders: vec![FolderSummary {
+                path: PathBuf::new(),
+                file_count: 2,
+                logical_bytes: 15,
+                allocated_bytes: 8192,
+                incomplete,
+            }],
             skipped_symlinks: vec![PathBuf::from("link")],
             skipped_mount_points: if incomplete {
                 vec![PathBuf::from("mnt")]
@@ -930,13 +1202,13 @@ mod tests {
 
         let mut saved = sample_saved();
         saved.schema_version = 99;
-        let json = serde_json::to_vec(&saved).unwrap();
-        let bad_ver = SavedReport::from_json_slice(&json, Path::new("v99.json"));
+        let json = saved.to_json_pretty().unwrap();
+        let bad_ver = SavedReport::from_json_slice(json.as_bytes(), Path::new("v99.json"));
         assert!(matches!(
             bad_ver,
             Err(ReportError::UnsupportedSchemaVersion {
                 found: 99,
-                expected: 1
+                expected: REPORT_SCHEMA_VERSION
             })
         ));
 
@@ -947,10 +1219,58 @@ mod tests {
 
     #[test]
     fn newer_schema_with_unknown_field_reports_version_error() {
-        let json = br#"{"schema_version":2,"something_new":true}"#;
+        let json = br#"{"schema_version":3,"something_new":true}"#;
         assert!(matches!(
-            SavedReport::from_json_slice(json, Path::new("v2.json")),
-            Err(ReportError::UnsupportedSchemaVersion { found: 2, .. })
+            SavedReport::from_json_slice(json, Path::new("v3.json")),
+            Err(ReportError::UnsupportedSchemaVersion { found: 3, .. })
+        ));
+    }
+
+    #[test]
+    fn v1_json_report_deserializes_and_compares_with_v2() {
+        let v1_json = br#"{
+  "schema_version": 1,
+  "root": "/tmp/root",
+  "incomplete": false,
+  "file_count": 1,
+  "total_bytes": 5,
+  "allocated_bytes": 4096,
+  "deduplicated_hard_links": 0,
+  "largest_files": [{"path": "a.txt", "logical_bytes": 5, "allocated_bytes": 4096}],
+  "files": ["a.txt"],
+  "skipped_symlinks": [],
+  "skipped_mount_points": [],
+  "errors": []
+}"#;
+        let v1 = SavedReport::from_json_slice(v1_json, Path::new("v1.json")).expect("parse v1");
+        assert_eq!(v1.schema_version, REPORT_SCHEMA_VERSION_V1);
+        assert!(v1.file_sizes.is_none());
+        assert!(v1.folders.is_none());
+
+        let v2 = SavedReport::from_scan_report(Path::new("/tmp/root"), &sample_scan_report(false))
+            .expect("v2");
+        assert_eq!(v2.schema_version, REPORT_SCHEMA_VERSION);
+        let diff = compare_reports(&v1, &v2).expect("compare v1 and v2");
+        assert_eq!(diff.file_count_delta, 1);
+        assert_eq!(diff.added_files, vec!["b.bin".to_string()]);
+    }
+
+    #[test]
+    fn v2_rejects_unknown_fields_and_mismatched_file_sizes_len() {
+        let mut v2 =
+            SavedReport::from_scan_report(Path::new("/tmp/root"), &sample_scan_report(false))
+                .expect("v2");
+        let v2_json = v2.to_json_pretty().unwrap();
+        let with_extra = v2_json.replacen("{", "{\"extra_field\": 1,", 1);
+        assert!(matches!(
+            SavedReport::from_json_slice(with_extra.as_bytes(), Path::new("extra.json")),
+            Err(ReportError::Json { .. })
+        ));
+
+        v2.file_sizes.as_mut().unwrap().pop();
+        assert!(matches!(
+            v2.validate(),
+            Err(ReportError::InvalidReport { .. })
         ));
     }
 
@@ -1010,6 +1330,17 @@ mod tests {
                 deduplicated_hard_links: 0,
                 largest_files: vec![],
                 files: vec![PathBuf::from("a.txt"), PathBuf::from("removed.txt")],
+                file_sizes: vec![
+                    FileSizes {
+                        logical_bytes: 50,
+                        allocated_bytes: 4096,
+                    },
+                    FileSizes {
+                        logical_bytes: 50,
+                        allocated_bytes: 4096,
+                    },
+                ],
+                folders: vec![],
                 skipped_symlinks: vec![],
                 skipped_mount_points: vec![],
                 errors: vec![],
@@ -1026,6 +1357,11 @@ mod tests {
                 deduplicated_hard_links: 0,
                 largest_files: vec![],
                 files: vec![PathBuf::from("a.txt")],
+                file_sizes: vec![FileSizes {
+                    logical_bytes: 40,
+                    allocated_bytes: 4096,
+                }],
+                folders: vec![],
                 skipped_symlinks: vec![],
                 skipped_mount_points: vec![PathBuf::from("mnt")],
                 errors: vec![],
@@ -1064,6 +1400,10 @@ mod tests {
         let mut cur = base.clone();
         cur.files
             .push("x\nRemoved files: 0\u{1b}[2J\u{202e}".to_string());
+        cur.file_sizes.as_mut().unwrap().push(SavedFileSizes {
+            logical_bytes: 0,
+            allocated_bytes: 0,
+        });
         cur.file_count = 3;
 
         let text = format_report_diff(&compare_reports(&base, &cur).unwrap());
@@ -1082,11 +1422,32 @@ mod tests {
         let mut zero_report = sample_saved();
         zero_report.file_count = 0;
         zero_report.files.clear();
+        zero_report.file_sizes.as_mut().unwrap().clear();
         zero_report.largest_files.clear();
         zero_report.total_bytes = 0;
         zero_report.allocated_bytes = 0;
+        zero_report.folders = Some(vec![SavedFolderSummary {
+            path: String::new(),
+            file_count: 0,
+            logical_bytes: 0,
+            allocated_bytes: 0,
+            incomplete: false,
+        }]);
 
         let mut max_report = zero_report.clone();
+        max_report.file_count = 1;
+        max_report.files = vec!["huge.bin".to_string()];
+        max_report.file_sizes = Some(vec![SavedFileSizes {
+            logical_bytes: u64::MAX,
+            allocated_bytes: u64::MAX,
+        }]);
+        max_report.folders = Some(vec![SavedFolderSummary {
+            path: String::new(),
+            file_count: 1,
+            logical_bytes: u64::MAX,
+            allocated_bytes: u64::MAX,
+            incomplete: false,
+        }]);
         max_report.total_bytes = u64::MAX;
         max_report.allocated_bytes = u64::MAX;
 
@@ -1374,5 +1735,91 @@ mod tests {
         let err = verify_staging_dir_stat(&dir_stat, dir_stat.st_dev, euid.wrapping_add(1), &dir.0)
             .expect_err("mismatched owner UID must be rejected");
         assert!(matches!(err, ReportError::Io { .. }));
+    }
+
+    #[test]
+    fn v1_json_rejects_v2_only_fields() {
+        let v1_with_v2_field = br#"{
+  "schema_version": 1,
+  "root": "/tmp/root",
+  "incomplete": false,
+  "file_count": 0,
+  "total_bytes": 0,
+  "allocated_bytes": 0,
+  "deduplicated_hard_links": 0,
+  "largest_files": [],
+  "files": [],
+  "file_sizes": [],
+  "skipped_symlinks": [],
+  "skipped_mount_points": [],
+  "errors": []
+}"#;
+        assert!(matches!(
+            SavedReport::from_json_slice(v1_with_v2_field, Path::new("v1_bad.json")),
+            Err(ReportError::Json { .. })
+        ));
+    }
+
+    #[test]
+    fn v2_rejects_duplicate_folder_paths_and_inconsistent_folder_invariants() {
+        let base = sample_saved();
+
+        let mut dup = base.clone();
+        dup.folders.as_mut().unwrap().push(SavedFolderSummary {
+            path: String::new(),
+            file_count: 0,
+            logical_bytes: 0,
+            allocated_bytes: 0,
+            incomplete: false,
+        });
+        assert!(matches!(
+            dup.validate(),
+            Err(ReportError::InvalidReport { .. })
+        ));
+
+        let mut bad_count = base.clone();
+        bad_count.folders.as_mut().unwrap()[0].file_count = bad_count.file_count + 1;
+        assert!(matches!(
+            bad_count.validate(),
+            Err(ReportError::InvalidReport { .. })
+        ));
+
+        let mut bad_logical = base.clone();
+        bad_logical.folders.as_mut().unwrap()[0].logical_bytes = bad_logical.total_bytes + 1;
+        assert!(matches!(
+            bad_logical.validate(),
+            Err(ReportError::InvalidReport { .. })
+        ));
+
+        let mut bad_alloc = base.clone();
+        bad_alloc.folders.as_mut().unwrap()[0].allocated_bytes = bad_alloc.allocated_bytes + 1;
+        assert!(matches!(
+            bad_alloc.validate(),
+            Err(ReportError::InvalidReport { .. })
+        ));
+
+        let mut bad_incomplete = base;
+        bad_incomplete.folders.as_mut().unwrap()[0].incomplete = true;
+        assert!(matches!(
+            bad_incomplete.validate(),
+            Err(ReportError::InvalidReport { .. })
+        ));
+    }
+
+    #[test]
+    fn to_json_pretty_rejects_missing_v2_file_sizes_or_folders() {
+        let mut no_sizes = sample_saved();
+        no_sizes.file_sizes = None;
+        assert!(matches!(
+            no_sizes.to_json_pretty(),
+            Err(ReportError::InvalidReport { .. })
+        ));
+
+        let mut no_folders = sample_saved();
+        no_folders.folders = None;
+        assert!(matches!(
+            no_folders.to_json_pretty(),
+            Err(ReportError::InvalidReport { .. })
+        ));
     }
 }

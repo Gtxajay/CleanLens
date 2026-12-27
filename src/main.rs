@@ -7,12 +7,14 @@ use cleanlens::report::{
     read_report_file, write_report_exclusive,
 };
 use cleanlens::scanner::{format_scan_report, scan_dir};
+use cleanlens::tui::{TuiRunError, run_tui};
 
 fn print_usage() {
     eprintln!(
         "Usage:\n  \
          cleanlens scan <path> [--json | --json-out <file>]\n  \
-         cleanlens compare <old.json> <new.json>"
+         cleanlens compare <old.json> <new.json>\n  \
+         cleanlens tui <path>"
     );
 }
 
@@ -140,6 +142,26 @@ fn run_compare(args: &[OsString]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn run_tui_cmd(args: &[OsString]) -> ExitCode {
+    if args.len() != 1 {
+        print_usage();
+        return ExitCode::from(1);
+    }
+
+    let root = Path::new(&args[0]);
+    match run_tui(root) {
+        Ok(code) => code,
+        Err(TuiRunError::Scan(err)) => {
+            eprintln!("Scan failed: {err:?}");
+            ExitCode::from(1)
+        }
+        Err(TuiRunError::Terminal(err)) => {
+            eprintln!("TUI terminal error: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
     if args.len() < 2 {
@@ -151,6 +173,8 @@ fn main() -> ExitCode {
         run_scan(&args[2..])
     } else if args[1] == "compare" {
         run_compare(&args[2..])
+    } else if args[1] == "tui" {
+        run_tui_cmd(&args[2..])
     } else {
         print_usage();
         ExitCode::from(1)
