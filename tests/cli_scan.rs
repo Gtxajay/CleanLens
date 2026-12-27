@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -147,16 +147,23 @@ fn cli_scan_subcommand_prints_report_and_rejects_bad_args() {
         "expected exit 0, stderr: {:?}",
         String::from_utf8_lossy(&ok.stderr)
     );
+    assert!(
+        ok.stderr.is_empty(),
+        "complete scan should not write stderr"
+    );
     let stdout = String::from_utf8_lossy(&ok.stdout);
     assert!(stdout.contains("Files (unique inodes): 1"));
     assert!(stdout.contains("Estimated logical size: 9 bytes"));
     assert!(stdout.contains("Estimated allocated size:"));
     assert!(stdout.contains("sample.txt"));
+    assert!(!stdout.contains("WARNING: INCOMPLETE SCAN"));
 
     let bad = Command::new(bin)
         .output()
         .expect("run cleanlens with no args");
     assert_eq!(bad.status.code(), Some(1));
+    assert!(bad.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("Usage: cleanlens scan <path>"));
 }
 
 #[test]
@@ -174,7 +181,8 @@ fn cli_scan_exits_one_on_fatal_error_and_two_on_incomplete_scan() {
         .output()
         .expect("run cleanlens scan on missing root");
     assert_eq!(fatal.status.code(), Some(1));
-    assert!(!String::from_utf8_lossy(&fatal.stderr).is_empty());
+    assert!(fatal.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&fatal.stderr).contains("Scan failed:"));
 
     // Incomplete scan: depth exceeding MAX_OPEN_DIR_FDS -> exit code 2.
     let deep_temp = TempRootGuard::new();
@@ -196,7 +204,52 @@ fn cli_scan_exits_one_on_fatal_error_and_two_on_incomplete_scan() {
         "expected exit 2 for incomplete scan, stderr: {:?}",
         String::from_utf8_lossy(&incomplete.stderr)
     );
+    assert!(
+        incomplete.stderr.is_empty(),
+        "incomplete scan report should go to stdout, not stderr"
+    );
     let stdout = String::from_utf8_lossy(&incomplete.stdout);
     assert!(stdout.contains("WARNING: INCOMPLETE SCAN"));
     assert!(stdout.contains("retained FD limit"));
+}
+
+#[test]
+fn scan_hand_calculated_accuracy_with_sparse_and_nested_hard_links() {
+    let temp = TempRootGuard::new();
+    let sub = temp.path().join("sub");
+    fs::create_dir(&sub).expect("create sub");
+
+    let a = temp.path().join("a.txt");
+    fs::write(&a, b"hello").expect("write a.txt");
+    fs::hard_link(&a, sub.join("a_link1.txt")).expect("create hard link 1");
+    fs::hard_link(&a, sub.join("a_link2.txt")).expect("create hard link 2");
+
+    let b_path = sub.join("b.bin");
+    fs::write(&b_path, b"nested_data").expect("write b.bin");
+
+    let sparse_path = temp.path().join("sparse.bin");
+    let sparse = File::create(&sparse_path).expect("create sparse.bin");
+    sparse.set_len(1_048_576).expect("set sparse length");
+    drop(sparse);
+
+    // Sum st_blocks * 512 from actual fixture metadata, counting unique inodes once.
+    let expected_allocated = [a, b_path, sparse_path]
+        .iter()
+        .map(|p| fs::symlink_metadata(p).expect("stat fixture file").blocks() * 512)
+        .sum::<u64>();
+
+    let report = scan_dir(temp.path()).expect("scan accuracy fixture");
+
+    assert_eq!(report.file_count, 3);
+    assert_eq!(report.deduplicated_hard_links, 2);
+    assert_eq!(report.total_bytes, 5 + 11 + 1_048_576);
+    assert_eq!(report.allocated_bytes, expected_allocated);
+    assert_eq!(
+        report.files,
+        vec![
+            PathBuf::from("a.txt"),
+            PathBuf::from("sparse.bin"),
+            PathBuf::from("sub/b.bin"),
+        ]
+    );
 }

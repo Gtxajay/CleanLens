@@ -1224,4 +1224,230 @@ mod tests {
         assert_eq!(report.errors.len(), 1);
         assert_eq!(report.errors[0].path, PathBuf::from("vanishing.txt"));
     }
+
+    #[test]
+    fn m6_ancestor_symlink_in_root_path_is_allowed() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m6_anc_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+
+        let real_parent = base.join("real_parent");
+        let target = real_parent.join("target");
+        fs::create_dir_all(&target).expect("create target");
+        fs::write(target.join("ok.txt"), b"ok").expect("write ok.txt");
+
+        let link_parent = base.join("link_parent");
+        symlink(&real_parent, &link_parent).expect("create ancestor symlink");
+
+        let report = scan_dir(&link_parent.join("target"))
+            .expect("ancestor symlink in root path should be allowed");
+        assert_eq!(report.file_count, 1);
+        assert_eq!(report.total_bytes, 2);
+        assert_eq!(report.files, vec![PathBuf::from("ok.txt")]);
+        assert!(!report.is_incomplete());
+    }
+
+    #[test]
+    fn m6_deterministic_file_to_symlink_replacement_does_not_escape() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m6_fileswap_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+
+        let inside = base.join("inside");
+        let outside = base.join("outside");
+        fs::create_dir(&inside).expect("create inside");
+        fs::create_dir(&outside).expect("create outside");
+        let target = inside.join("target.txt");
+        fs::write(&target, b"in").expect("write target");
+        let secret = outside.join("secret.bin");
+        fs::write(&secret, [b'S'; 64]).expect("write outside secret");
+
+        let mut swapped = false;
+        let report = scan_dir_with_hooks(
+            &inside,
+            |rel| {
+                if !swapped && rel == Path::new("target.txt") {
+                    fs::remove_file(&target).expect("remove target");
+                    symlink(&secret, &target).expect("replace file with symlink to outside");
+                    swapped = true;
+                }
+            },
+            |_| {},
+        )
+        .expect("scan should skip replaced file symlink");
+
+        assert!(swapped, "on_before_stat hook must have triggered");
+        assert_eq!(report.file_count, 0);
+        assert_eq!(report.total_bytes, 0);
+        assert_eq!(report.skipped_symlinks, vec![PathBuf::from("target.txt")]);
+    }
+
+    #[test]
+    fn m6_child_dir_open_enosys_is_fatal_and_releases_fds() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m6_enosys_dir_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+        fs::create_dir(base.join("sub")).expect("create sub");
+
+        let mut hooks = TestHooks {
+            on_before_stat: &mut |_| {},
+            on_before_dir_open: &mut |_| {},
+            inject_openat2_err: &mut |_, stage| {
+                if stage == "dir_open" {
+                    Some(Errno::NOSYS)
+                } else {
+                    None
+                }
+            },
+            live_dir_fds: 0,
+            peak_dir_fds: 0,
+        };
+        let res = scan_dir_core(&base, Some(&mut hooks));
+        assert!(matches!(
+            res,
+            Err(ScanError::UnsupportedKernelOrBlocked { .. })
+        ));
+        assert_eq!(hooks.live_dir_fds, 0);
+    }
+
+    #[test]
+    fn m6_scan_retries_eagain_up_to_three_times_and_records_after_four() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m6_eagain_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+        fs::write(base.join("a.txt"), b"aaa").expect("write a.txt");
+        fs::write(base.join("b.txt"), b"bbb").expect("write b.txt");
+
+        let mut a_calls = 0usize;
+        let mut b_calls = 0usize;
+        let mut hooks = TestHooks {
+            on_before_stat: &mut |_| {},
+            on_before_dir_open: &mut |_| {},
+            inject_openat2_err: &mut |rel, stage| {
+                if stage != "entry_meta" {
+                    return None;
+                }
+                if rel == Path::new("a.txt") {
+                    a_calls += 1;
+                    if a_calls <= MAX_EAGAIN_RETRIES {
+                        return Some(Errno::AGAIN);
+                    }
+                } else if rel == Path::new("b.txt") {
+                    b_calls += 1;
+                    return Some(Errno::AGAIN);
+                }
+                None
+            },
+            live_dir_fds: 0,
+            peak_dir_fds: 0,
+        };
+
+        let report = scan_dir_core(&base, Some(&mut hooks)).expect("EAGAIN on child is non-fatal");
+        assert_eq!(hooks.live_dir_fds, 0);
+        assert_eq!(a_calls, 4);
+        assert_eq!(b_calls, 4);
+        assert_eq!(report.file_count, 1);
+        assert_eq!(report.files, vec![PathBuf::from("a.txt")]);
+        assert!(report.is_incomplete());
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].path, PathBuf::from("b.txt"));
+    }
+
+    #[test]
+    fn m6_peak_dir_fds_never_exceeds_max_open_dir_fds() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct LocalGuard(PathBuf);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("cl_m6_peak_{pid}_{seq}"));
+        fs::create_dir(&base).expect("create temp base");
+        let _guard = LocalGuard(base.clone());
+
+        let mut cur = base.clone();
+        for i in 0..(MAX_OPEN_DIR_FDS + 1) {
+            cur = cur.join(format!("d{i}"));
+            fs::create_dir(&cur).expect("create nested dir");
+        }
+
+        let mut hooks = TestHooks {
+            on_before_stat: &mut |_| {},
+            on_before_dir_open: &mut |_| {},
+            inject_openat2_err: &mut |_, _| None,
+            live_dir_fds: 0,
+            peak_dir_fds: 0,
+        };
+
+        let report = scan_dir_core(&base, Some(&mut hooks)).expect("scan deep tree");
+        assert!(report.is_incomplete());
+        assert_eq!(hooks.live_dir_fds, 0);
+        assert!(
+            hooks.peak_dir_fds <= MAX_OPEN_DIR_FDS,
+            "peak_dir_fds ({}) exceeded MAX_OPEN_DIR_FDS ({})",
+            hooks.peak_dir_fds,
+            MAX_OPEN_DIR_FDS
+        );
+    }
 }
