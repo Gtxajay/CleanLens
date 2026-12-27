@@ -3,10 +3,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cleanlens::report::{
-    SavedReport, compare_reports, ensure_output_outside_scan_root, format_report_diff,
-    read_report_file, write_report_exclusive,
+    SavedReport, compare_reports, ensure_output_outside_scan_root, escape_for_terminal,
+    format_report_diff, read_report_file, write_report_exclusive,
 };
 use cleanlens::scanner::{format_scan_report, scan_dir};
+use cleanlens::trends::{
+    MAX_TREND_REPORTS, MIN_TREND_REPORTS, TrendLoadError, analyze_trends_from_loader,
+    format_trend_report,
+};
 use cleanlens::tui::{TuiRunError, run_tui_interactive};
 
 fn print_usage() {
@@ -14,6 +18,7 @@ fn print_usage() {
         "Usage:\n  \
          cleanlens scan <path> [--json | --json-out <file>]\n  \
          cleanlens compare <old.json> <new.json>\n  \
+         cleanlens trends <r1.json> <r2.json> [r3.json ...]\n  \
          cleanlens tui [<path>]"
     );
 }
@@ -142,6 +147,43 @@ fn run_compare(args: &[OsString]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn run_trends(args: &[OsString]) -> ExitCode {
+    if !(MIN_TREND_REPORTS..=MAX_TREND_REPORTS).contains(&args.len()) {
+        eprintln!(
+            "Invalid argument count for trends: expected {MIN_TREND_REPORTS}-{MAX_TREND_REPORTS} report paths, got {}.",
+            args.len()
+        );
+        print_usage();
+        return ExitCode::from(1);
+    }
+
+    let trend =
+        match analyze_trends_from_loader(args.len(), |idx| read_report_file(Path::new(&args[idx])))
+        {
+            Ok(trend) => trend,
+            Err(TrendLoadError::Load {
+                snapshot_index,
+                source,
+            }) => {
+                let shown_path =
+                    escape_for_terminal(&Path::new(&args[snapshot_index]).to_string_lossy());
+                eprintln!("Failed to read report '{shown_path}': {source}");
+                return ExitCode::from(1);
+            }
+            Err(TrendLoadError::Trend(err)) => {
+                eprintln!("Trend analysis failed: {err}");
+                return ExitCode::from(1);
+            }
+        };
+
+    print!("{}", format_trend_report(&trend));
+    if trend.any_incomplete {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn run_tui_cmd(args: &[OsString]) -> ExitCode {
     let initial_path = match args {
         [] => None,
@@ -176,6 +218,8 @@ fn main() -> ExitCode {
         run_scan(&args[2..])
     } else if args[1] == "compare" {
         run_compare(&args[2..])
+    } else if args[1] == "trends" {
+        run_trends(&args[2..])
     } else if args[1] == "tui" {
         run_tui_cmd(&args[2..])
     } else {

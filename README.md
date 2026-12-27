@@ -9,6 +9,7 @@ cleanlens scan <path>
 cleanlens scan <path> --json
 cleanlens scan <path> --json-out <file>
 cleanlens compare <old.json> <new.json>
+cleanlens trends <r1.json> <r2.json> [r3.json ...]
 cleanlens tui [<path>]
 ```
 
@@ -16,7 +17,7 @@ cleanlens tui [<path>]
 
 * `0`: Complete scan, cancelled TUI session, or successful `compare`.
 * `1`: Fatal error (including fatal scan error reported by the TUI worker), invalid/conflicting CLI arguments, or report export/parse failure.
-* `2`: Incomplete scan (child traversal errors or skipped mount points; `WARNING: INCOMPLETE SCAN` is printed in CLI modes).
+* `2`: Incomplete scan or trend analysis including at least one incomplete snapshot (`WARNING: INCOMPLETE SCAN` / `WARNING: TREND INCLUDES INCOMPLETE SCAN(S)`).
 
 ## Interactive TUI (`cleanlens tui [<path>]`)
 
